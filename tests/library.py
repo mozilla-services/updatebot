@@ -212,6 +212,41 @@ class TestLibraryProvider(unittest.TestCase):
             with self.assertRaises(Exception, msg=repr(broken)):
                 read_stages(broken)
 
+    def testReadCompletedStages(self):
+        def read(contents, index):
+            with tempfile.TemporaryDirectory() as gecko:
+                with open(os.path.join(gecko, "moz.yaml"), "w") as f:
+                    f.write(contents)
+                return self.libraryprovider.read_completed_stages(gecko, Struct(yaml_path='moz.yaml'), index)
+
+        stages = """vendoring:
+  url: https://example.invalid
+  stages:
+    - name: fetch
+      actions:
+        - action: fetch
+        - action: run-script
+          script: %s
+          cwd: '{yaml_dir}'
+    - name: patches
+      patches: [%s]
+"""
+        self.assertEqual(read(stages % ("gen.py", "a.patch"), 1), read(stages % ("gen.py", "b.patch"), 1),
+                         "Changing the failing stage counted as changing the ones before it")
+        self.assertNotEqual(read(stages % ("gen.py", "a.patch"), 1), read(stages % ("other.py", "a.patch"), 1),
+                            "Changing an earlier stage's script wasn't noticed")
+        self.assertIsNone(read(stages % ("gen.py", "a.patch"), 0))
+
+        old = "vendoring:\n  url: https://example.invalid\n  keep: [%s]\n  patches: [%s]\n"
+        self.assertEqual(read(old % ("x", "a.patch"), 1), read(old % ("x", "b.patch"), 1))
+        self.assertNotEqual(read(old % ("x", "a.patch"), 1), read(old % ("y", "a.patch"), 1))
+
+    def testReadRevision(self):
+        with tempfile.TemporaryDirectory() as gecko:
+            with open(os.path.join(gecko, "moz.yaml"), "w") as f:
+                f.write("origin:\n  name: foo\n  revision: abc123\nvendoring:\n  url: https://example.invalid\n")
+            self.assertEqual(self.libraryprovider.read_revision(gecko, Struct(yaml_path='moz.yaml')), "abc123")
+
     def testStageCommitMessages(self):
         library = Struct(name='foo', stages=[
             {'name': 'fetch', 'patches': ['early.patch'], 'title': None},

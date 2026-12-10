@@ -252,6 +252,21 @@ Updatebot will be unable to do anything more for this library version.
         return s
 
     @staticmethod
+    def AI_FIXED_SCRIPTS(outcome, details):
+        explanations = {
+            "trivial success": "This means the scripts were adapted to the new version in a straightforward way and should be reliable.",
+            "uncertain success": "This means fixing them required non-trivial judgement, or works around a problem, and the result should be reviewed carefully.",
+        }
+        s = "Updatebot's AI assistant fixed the scripts that failed while vendoring and reported an outcome of '%s'.\n\n" % outcome
+        explanation = explanations.get(outcome)
+        if explanation:
+            s += explanation + "\n\n"
+        if details:
+            for line in details.split("\n"):
+                s += "> " + line + "\n"
+        return s
+
+    @staticmethod
     def COULD_NOT_VENDOR_ALL_FILES(library, revision, errormessage):
         s = "`%s` reported an error editing moz.build files:\n" % CommentTemplates.VENDOR_COMMAND(library, revision)
         for line in errormessage.split("\n"):

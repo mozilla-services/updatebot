@@ -200,24 +200,29 @@ class VendorTaskRunner(BaseTaskRunner):
         return created_job
 
     @logEntryExit
-    def _ai_fix_stage(self, job, library, stage, index, new_version, msg):
+    def _ai_fix_stage(self, job, library, stage, index, new_version, msg, result, job_outcome):
         """
-        Ask the AI to fix the patches of a stage that failed with msg. Returns
-        whether it committed a fix, after which the library's stages are re-read;
-        if not, the job has been given up on.
+        Ask the AI to fix a stage that failed with msg: its patches, if result is a
+        PATCH_CONFLICT, or else its scripts. Returns whether it committed a fix,
+        after which the library's stages are re-read; if not, the job has been
+        given up on, with job_outcome.
         """
         gecko_path = self.config['General'].get('gecko-path')
         self.mercurialProvider.discard_working_directory()
         before = self.mercurialProvider.current_revision()
         revision_before = self.libraryProvider.read_revision(gecko_path, library)
         completed_stages_before = self.libraryProvider.read_completed_stages(gecko_path, library, index)
-        outcome, details = self.aiProvider.resolve_patch_conflicts(
-            library, stage, self.vendorProvider.stage_command(library, index, new_version),
-            "Bug %s - Update %s local patches to apply cleanly" % (job.bugzilla_id, library.name),
-            cwd=gecko_path, job_id=job.id)
+        if result == VendorResult.PATCH_CONFLICT:
+            fix = self.aiProvider.resolve_patch_conflicts
+            commit_message = "Bug %s - Update %s local patches to apply cleanly" % (job.bugzilla_id, library.name)
+        else:
+            fix = self.aiProvider.fix_script_failure
+            commit_message = "Bug %s - Update %s vendoring scripts to work with the new version" % (job.bugzilla_id, library.name)
+        outcome, details = fix(library, stage, self.vendorProvider.stage_command(library, index, new_version),
+                               commit_message, cwd=gecko_path, job_id=job.id)
 
         if outcome == "failure":
-            VendoringUtilities.give_up(self, job, library, JOBOUTCOME.COULD_NOT_PATCH, CommentTemplates.COULD_NOT_GENERAL_ERROR_WITH_AI(
+            VendoringUtilities.give_up(self, job, library, job_outcome, CommentTemplates.COULD_NOT_GENERAL_ERROR_WITH_AI(
                 "%s." % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), initialerrormessage=msg, ai_outcome=outcome, ai_details=details))
             return False
         # Its fix has to be one commit on top of ours: anything uncommitted is discarded,
@@ -225,7 +230,7 @@ class VendorTaskRunner(BaseTaskRunner):
         ai_commits = self.mercurialProvider.commits_since(before)
         if len(ai_commits) != 1:
             self.logger.log_exception(Exception("The AI reported '%s' for %s's '%s' stage but made %s commits on top of ours, not one." % (outcome, library.name, stage['name'], len(ai_commits))))
-            VendoringUtilities.give_up(self, job, library, JOBOUTCOME.COULD_NOT_PATCH, CommentTemplates.AI_DIDNT_COMMIT(CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), outcome, details))
+            VendoringUtilities.give_up(self, job, library, job_outcome, CommentTemplates.AI_DIDNT_COMMIT(CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), outcome, details))
             return False
 
         self.mercurialProvider.discard_working_directory()
@@ -233,15 +238,16 @@ class VendorTaskRunner(BaseTaskRunner):
             self.libraryProvider.reload_stages(gecko_path, library)
         except Exception as e:
             # The AI may have broken the moz.yaml
-            VendoringUtilities.give_up(self, job, library, JOBOUTCOME.COULD_NOT_PATCH, CommentTemplates.COULD_NOT_GENERAL_ERROR(
-                "%s even after AI conflict resolution." % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=VendoringUtilities.exception_message(e)))
+            VendoringUtilities.give_up(self, job, library, job_outcome, CommentTemplates.COULD_NOT_GENERAL_ERROR(
+                "%s even after the AI's fix." % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=VendoringUtilities.exception_message(e)))
             return False
         assert self.libraryProvider.read_revision(gecko_path, library) == revision_before, "The AI's fix for %s's '%s' stage changed the moz.yaml's revision from %s to %s" % (
             library.name, stage['name'], revision_before, self.libraryProvider.read_revision(gecko_path, library))
         # The stages before this one have run and been committed, and the commits refer to them by index
         assert self.libraryProvider.read_completed_stages(gecko_path, library, index) == completed_stages_before, "The AI's fix for %s's '%s' stage changed the stages before it" % (library.name, stage['name'])
 
-        self.bugzillaProvider.comment_on_bug(job.bugzilla_id, CommentTemplates.AI_RESOLVED_PATCH_CONFLICTS(outcome, details),
+        comment = CommentTemplates.AI_RESOLVED_PATCH_CONFLICTS if result == VendorResult.PATCH_CONFLICT else CommentTemplates.AI_FIXED_SCRIPTS
+        self.bugzillaProvider.comment_on_bug(job.bugzilla_id, comment(outcome, details),
                                              needinfo=library.maintainer_bz if outcome == "uncertain success" else None)
         return True
 
@@ -291,9 +297,9 @@ class VendorTaskRunner(BaseTaskRunner):
         # runs on top of it. Until a stage fails, or they've all run and changed
         # something, there's no job or bug, so the commits have temporary messages.
         start = self.mercurialProvider.current_revision()
-        commits = []  # ('stage', index) or ('ai', index), oldest first
+        commits = []  # ('stage', index), ('ai', index) or ('ai-script', index), oldest first
         created_job = None
-        ai_tried = set()  # The AI gets one try at each stage whose patches don't apply
+        ai_tried = set()  # The AI gets one try at each stage's patches, and one at its scripts
 
         def final_message(bug_id, index):
             return "Bug %s - %s" % (bug_id, CommitTemplates.STAGE_COMMIT_MESSAGE(library, index, new_version))
@@ -321,7 +327,7 @@ class VendorTaskRunner(BaseTaskRunner):
                 self.mercurialProvider.reset_repository()
                 return
 
-            if result in (VendorResult.GENERAL_ERROR, VendorResult.PATCH_CONFLICT) and not created_job:
+            if result in (VendorResult.GENERAL_ERROR, VendorResult.PATCH_CONFLICT, VendorResult.SCRIPT_ERROR) and not created_job:
                 # If a stage failed, it will never be a spurious update, so create the bug
                 # and we'll be attaching something.
                 created_job = create_job_and_file_bug()
@@ -330,19 +336,21 @@ class VendorTaskRunner(BaseTaskRunner):
                 if index == 0:
                     return VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_VENDOR, CommentTemplates.COULD_NOT_VENDOR(library, new_version, msg))
                 return VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_PATCH, CommentTemplates.COULD_NOT_GENERAL_ERROR(
-                    "%s (this wasn't a patch conflict, so Updatebot didn't ask its AI assistant to resolve it)" % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=msg))
-            elif result == VendorResult.PATCH_CONFLICT:
-                if stage['name'] in ai_tried:
-                    # AI Conflict resolution succeeded previously, but the stage still failed.
-                    return VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_PATCH, CommentTemplates.COULD_NOT_GENERAL_ERROR(
-                        "%s even after AI conflict resolution." % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=msg))
+                    "%s (this wasn't a patch conflict or a failing script, so Updatebot didn't ask its AI assistant to resolve it)" % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=msg))
+            elif result in (VendorResult.PATCH_CONFLICT, VendorResult.SCRIPT_ERROR):
+                # A first stage whose script fails couldn't vendor the library at all
+                job_outcome = JOBOUTCOME.COULD_NOT_VENDOR if result == VendorResult.SCRIPT_ERROR and index == 0 else JOBOUTCOME.COULD_NOT_PATCH
+                if (stage['name'], result) in ai_tried:
+                    # The AI's fix seemed to work, but the stage still failed the same way.
+                    return VendoringUtilities.give_up(self, created_job, library, job_outcome, CommentTemplates.COULD_NOT_GENERAL_ERROR(
+                        "%s even after the AI's fix." % CommitTemplates.STAGE_TASK_FOR_BUG_COMMENT(stage), errormessage=msg))
 
-                if not self._ai_fix_stage(created_job, library, stage, index, new_version, msg):
+                if not self._ai_fix_stage(created_job, library, stage, index, new_version, msg, result, job_outcome):
                     return
 
-                # AI Conflict resolution seemed to work, so mark this stage as tried and record its commit
-                ai_tried.add(stage['name'])
-                commits.append(('ai', index))
+                # The AI's fix seemed to work, so mark this stage as tried and record its commit
+                ai_tried.add((stage['name'], result))
+                commits.append(('ai' if result == VendorResult.PATCH_CONFLICT else 'ai-script', index))
 
                 # We either re-run this stage if it still exists, or move on to the next one
                 names = [s['name'] for s in library.stages]

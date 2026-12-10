@@ -2,6 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
+import re
 import subprocess
 
 from components.utilities import string_date_to_uniform_string_date, retry
@@ -15,6 +16,7 @@ class VendorResult:
     SPURIOUS_UPDATE = 3
     GENERAL_ERROR = 4
     PATCH_CONFLICT = 5
+    SCRIPT_ERROR = 6
 
 
 class VendorProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
@@ -84,4 +86,8 @@ class VendorProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider)
         # mach logs this for a patch that doesn't apply, and not for a failed action
         if "Could not apply" in msg:
             return (VendorResult.PATCH_CONFLICT, msg)
+        # mach logs each action before it runs it, and a command that fails raises this
+        actions = re.findall(r"action: ([\w-]+) ", msg)
+        if "Process executed with non-0 exit code" in msg and actions and actions[-1] in ("run-script", "run-command"):
+            return (VendorResult.SCRIPT_ERROR, msg)
         return (VendorResult.GENERAL_ERROR, msg)

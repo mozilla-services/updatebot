@@ -15,6 +15,7 @@ from components.providerbase import BaseProvider, INeedsCommandProvider, INeedsL
 
 
 CONFLICT_RESOLUTION_RESULT_FILE = "conflict_resolution_result.json"
+SCRIPT_FIX_RESULT_FILE = "script_fix_result.json"
 
 
 class AIResult:
@@ -133,8 +134,6 @@ class AIProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
         verdict), and details its explanation, one line per item. job_id only
         labels debug output.
         """
-        self._debug_label = "%s_job%s" % (library.name, job_id if job_id is not None else "none")
-
         if library.uses_stages:
             patch_source = ("the `%s` stage in its `vendoring` `stages`, and the patch files that stage "
                             "applies: its `patches`, or the `patches` of its `apply-patches` actions" % stage['name'])
@@ -147,22 +146,46 @@ class AIProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
                                    stage_command=" ".join(stage_command),
                                    patch_source=patch_source)
         prompt = load_prompt("conflict_resolution", conflict_resolution_instructions=instructions)
-        system_prompt = load_prompt("system")
+        return self._fix_stage(library, prompt, CONFLICT_RESOLUTION_RESULT_FILE, cwd, job_id)
 
-        self._run_prompt(prompt, system_prompt=system_prompt, cwd=cwd)
+    @logEntryExit
+    def fix_script_failure(self, library, stage, stage_command, commit_message, cwd=None, job_id=None):
+        """
+        Like resolve_patch_conflicts, for a stage_command that fails because one of
+        the stage's run-script or run-command actions does. The verdict is written
+        to SCRIPT_FIX_RESULT_FILE.
+        """
+        if library.uses_stages:
+            script_source = ("the `%s` stage in its `vendoring` `stages`, and the `run-script` and "
+                             "`run-command` actions that stage runs" % stage['name'])
+        else:
+            script_source = "the `run-script` and `run-command` actions in its `vendoring` `update-actions`"
+        prompt = load_prompt("script_failure",
+                             moz_yaml_path=library.yaml_path,
+                             moz_yaml_dir=os.path.dirname(library.yaml_path),
+                             fix_commit_message=commit_message,
+                             stage_name=stage['name'],
+                             stage_command=" ".join(stage_command),
+                             script_source=script_source)
+        return self._fix_stage(library, prompt, SCRIPT_FIX_RESULT_FILE, cwd, job_id)
 
-        result_path = os.path.join(cwd, CONFLICT_RESOLUTION_RESULT_FILE) if cwd else CONFLICT_RESOLUTION_RESULT_FILE
+    def _fix_stage(self, library, prompt, result_file, cwd, job_id):
+        """Run the prompt, and read the (outcome, details) verdict it has the AI write to result_file."""
+        self._debug_label = "%s_job%s" % (library.name, job_id if job_id is not None else "none")
+        self._run_prompt(prompt, system_prompt=load_prompt("system"), cwd=cwd)
+
+        result_path = os.path.join(cwd, result_file) if cwd else result_file
         try:
             with open(result_path) as f:
                 resolution = json.load(f)
             os.remove(result_path)
         except (OSError, ValueError):
-            self.logger.log("Could not read %s after AI conflict resolution." % CONFLICT_RESOLUTION_RESULT_FILE, level=LogLevel.Warning)
+            self.logger.log("Could not read %s after asking the AI to fix the stage." % result_file, level=LogLevel.Warning)
             return ("failure", "")
         if not isinstance(resolution, dict):
             resolution = {}
         outcome = resolution.get("outcome")
-        self.logger.log("AI conflict resolution outcome: %s" % outcome, level=LogLevel.Info)
+        self.logger.log("AI outcome: %s" % outcome, level=LogLevel.Info)
         if outcome not in ("trivial success", "uncertain success", "failure"):
             self.logger.log("Treating the unrecognised outcome %r as a failure." % outcome, level=LogLevel.Warning)
             outcome = "failure"

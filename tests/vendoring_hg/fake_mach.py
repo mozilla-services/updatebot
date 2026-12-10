@@ -91,9 +91,13 @@ def apply_patches(vendor_dir, patches):
 def run_post_patch_scripts(vendor_dir, scripts):
     env = dict(os.environ, GECKO_PATH=os.getcwd(), MACH_VENDOR="1")
     for script in scripts:
-        ret = subprocess.run([os.path.abspath(os.path.join(vendor_dir, script))], cwd=vendor_dir, env=env)
+        command = os.path.abspath(os.path.join(vendor_dir, script))
+        # What mozbuild logs before a run-script action, and raises when it fails
+        print("action: run-script command: %s working dir: %s args: []" % (command, vendor_dir), flush=True)
+        ret = subprocess.run([command], cwd=vendor_dir, env=env)
         if ret.returncode:
-            print("Error running mach: %s exited with %d" % (script, ret.returncode))
+            print("Error running mach:")
+            print("Exception: Process executed with non-0 exit code %d: %s" % (ret.returncode, command))
             sys.exit(1)
 
 

@@ -159,6 +159,16 @@ class TestAIProviderResolvePatchConflicts(unittest.TestCase):
         self.assertIn("the list of patches in its `vendoring` `patches`", p)
         self.assertNotIn("{{", p)
 
+    def test_max_turns(self):
+        def max_turns(config):
+            cmd = RecordingCommandProvider(stdout='{"is_error": false}')
+            with tempfile.TemporaryDirectory() as d:
+                make_ai(config, cmd).resolve_patch_conflicts(library(), PATCHES_STAGE, ["./mach"], "msg", cwd=d)
+            args = cmd.calls[0]["args"]
+            return args[args.index("--max-turns") + 1]
+        self.assertEqual(max_turns({}), "300")
+        self.assertEqual(max_turns({"max-turns": 50}), "50")
+
     def test_no_apikey_passes_no_env(self):
         canned = json.dumps({"outcome": "failure", "details": []})
         cmd = RecordingCommandProvider(stdout='{"is_error": false}', result_file_contents=canned)

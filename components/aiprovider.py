@@ -38,7 +38,7 @@ class AIProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
 
     def __init__(self, config):
         self.model = config.get('model', 'claude-opus-4-8')
-        self.max_turns = config.get('max-turns', 30)
+        self.max_turns = config.get('max-turns', 300)
         self.timeout = config.get('timeout', 60 * 60)
         # API key for the AI CLI, supplied through the config dictionary (like
         # the Database password and Bugzilla apikey). Passed to the CLI via the

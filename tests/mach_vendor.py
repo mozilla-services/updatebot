@@ -113,6 +113,18 @@ class TestVendorProvider(unittest.TestCase):
         self.assertEqual(self._vendor_stage(254, uses_stages=False)[0], VendorResult.SPURIOUS_UPDATE)
         self.assertEqual(self._vendor_stage(254)[0], VendorResult.GENERAL_ERROR)
 
+    def testScriptFailures(self):
+        failed = "Exception: Process executed with non-0 exit code 1: %s"
+        for action in ("run-script", "run-command"):
+            output = "action: %s command: ./update.py working dir: /gecko args: []\n%s" % (action, failed % "./update.py")
+            self.assertEqual(self._vendor_stage(1, output=output)[0], VendorResult.SCRIPT_ERROR, action)
+        # A command run by some other action, after a script that worked
+        output = "action: run-script command: ./update.py working dir: /gecko args: []\naction: vcs-add-remove-files dir: /gecko/lib\n%s" % (failed % "hg")
+        self.assertEqual(self._vendor_stage(1, output=output)[0], VendorResult.GENERAL_ERROR)
+        # A patch that doesn't apply is a conflict, even after a script
+        output = "action: run-script command: ./update.py working dir: /gecko args: []\nCould not apply foo.patch\n%s" % (failed % "patch")
+        self.assertEqual(self._vendor_stage(1, output=output)[0], VendorResult.PATCH_CONFLICT)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=0)

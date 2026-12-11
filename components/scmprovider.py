@@ -152,11 +152,13 @@ class CommitTemplates:
     @staticmethod
     def PHAB_REVISION_PURPOSE(library, commit):
         # The purpose recorded for a commit's Phabricator revision. commit is
-        # ('stage', index) for a vendoring stage, or ('ai', index) for the AI's fix
-        # to that stage's patches.
+        # ('stage', index) for a vendoring stage, or ('ai', index) or ('ai-script',
+        # index) for the AI's fix to that stage's patches or scripts.
         kind, index = commit
         if kind == 'ai':
             return 'patch conflict resolution commit'
+        if kind == 'ai-script':
+            return 'script fix commit'
         if index == 0:
             return 'vendoring commit'
         if library.stages[index]['patches']:

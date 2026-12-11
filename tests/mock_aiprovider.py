@@ -16,7 +16,7 @@ class MockAIProvider(BaseProvider, INeedsLoggingProvider):
     """
     A stand-in for AIProvider used by the functionality tests. It never shells
     out to a real AI CLI; instead resolve_patch_conflicts returns a result
-    driven by the provider's config:
+    driven by the provider's config, as does fix_script_failure:
 
       'ai_outcome':  the 'outcome' value to report ('trivial success',
                      'uncertain success', 'failure'), or None to simulate the
@@ -26,8 +26,8 @@ class MockAIProvider(BaseProvider, INeedsLoggingProvider):
                      message to use, to do what the AI would (fix the patches
                      and commit them).
 
-    It also records how many times it was asked to resolve conflicts so tests
-    can assert whether the AI path was taken.
+    It also records how many times it was asked to fix something, and what, so
+    tests can assert whether the AI path was taken.
     """
 
     def __init__(self, config):
@@ -40,12 +40,20 @@ class MockAIProvider(BaseProvider, INeedsLoggingProvider):
         self.resolve_calls = []
 
     def resolve_patch_conflicts(self, library, stage, stage_command, commit_message, cwd=None, job_id=None):
-        self.resolve_call_count += 1
-        self.resolve_calls.append({'stage_name': stage['name'], 'stage_command': " ".join(stage_command), 'commit_message': commit_message})
-        self.logger.log("MockAIProvider.resolve_patch_conflicts called for %s (outcome=%s)" % (
-            library.yaml_path, self.ai_outcome), level=LogLevel.Info)
-        if self.ai_fix:
-            self.ai_fix(cwd, commit_message)
-        if self.ai_outcome is None:
-            return ("failure", "")
-        return (self.ai_outcome, "\n".join(self.ai_details))
+        return _fix(self, 'patches', library, stage, stage_command, commit_message, cwd)
+
+    def fix_script_failure(self, library, stage, stage_command, commit_message, cwd=None, job_id=None):
+        return _fix(self, 'script', library, stage, stage_command, commit_message, cwd)
+
+
+def _fix(ai, kind, library, stage, stage_command, commit_message, cwd):
+    # Outside the class, which may only have the real AIProvider's methods
+    ai.resolve_call_count += 1
+    ai.resolve_calls.append({'kind': kind, 'stage_name': stage['name'], 'stage_command': " ".join(stage_command), 'commit_message': commit_message})
+    ai.logger.log("MockAIProvider asked to fix the %s of %s (outcome=%s)" % (
+        kind, library.yaml_path, ai.ai_outcome), level=LogLevel.Info)
+    if ai.ai_fix:
+        ai.ai_fix(cwd, commit_message)
+    if ai.ai_outcome is None:
+        return ("failure", "")
+    return (ai.ai_outcome, "\n".join(ai.ai_details))

@@ -13,7 +13,7 @@ import unittest
 sys.path.append(".")
 sys.path.append("..")
 
-from components.aiprovider import AIProvider, CONFLICT_RESOLUTION_RESULT_FILE
+from components.aiprovider import AIProvider, CONFLICT_RESOLUTION_RESULT_FILE, SCRIPT_FIX_RESULT_FILE
 from components.utilities import Struct, load_prompt
 from components.logging import SimpleLogger
 
@@ -25,10 +25,11 @@ class RecordingCommandProvider:
     conflict_resolution_result.json into cwd the way the real CLI would.
     """
 
-    def __init__(self, stdout="{}", returncode=0, result_file_contents=None):
+    def __init__(self, stdout="{}", returncode=0, result_file_contents=None, result_file=CONFLICT_RESOLUTION_RESULT_FILE):
         self.stdout = stdout
         self.returncode = returncode
         self.result_file_contents = result_file_contents
+        self.result_file = result_file
         self.calls = []
 
     def run(self, args, shell=False, clean_return=True, cwd=None, stdin_path=None, timeout=60 * 20, env=None):
@@ -44,7 +45,7 @@ class RecordingCommandProvider:
                     call["system_prompt"] = f.read()
         self.calls.append(call)
         if self.result_file_contents is not None and cwd:
-            with open(os.path.join(cwd, CONFLICT_RESOLUTION_RESULT_FILE), "w") as f:
+            with open(os.path.join(cwd, self.result_file), "w") as f:
                 f.write(self.result_file_contents)
         return Struct(**{"stdout": self.stdout,
                          "returncode": self.returncode,
@@ -176,6 +177,34 @@ class TestAIProviderResolvePatchConflicts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ai.resolve_patch_conflicts(library(), PATCHES_STAGE, ["./mach"], "msg", cwd=d)
         self.assertIsNone(cmd.calls[0]["env"])
+
+
+class TestAIProviderFixScriptFailure(unittest.TestCase):
+    def test_success_and_prompt(self):
+        canned = json.dumps({"outcome": "uncertain success", "details": ["stripped a .gn setting"]})
+        cmd = RecordingCommandProvider(stdout='{"is_error": false}', result_file_contents=canned, result_file=SCRIPT_FIX_RESULT_FILE)
+        stage = {'name': 'fetch', 'actions': [], 'title': None}
+        with tempfile.TemporaryDirectory() as d:
+            resolution = make_ai({}, cmd).fix_script_failure(library("gfx/angle/moz.yaml"), stage, ["./mach", "vendor", "gfx/angle/moz.yaml", "--revision", "abc"],
+                                                             "Bug 1 - fix scripts", cwd=d)
+            self.assertFalse(os.path.exists(os.path.join(d, SCRIPT_FIX_RESULT_FILE)))
+
+        self.assertEqual(resolution, ("uncertain success", "stripped a .gn setting"))
+        p = cmd.calls[0]["prompt"]
+        self.assertIn("Run `./mach vendor gfx/angle/moz.yaml --revision abc`", p)
+        self.assertIn("the `fetch` stage in its `vendoring` `stages`, and the `run-script` and `run-command` actions", p)
+        self.assertIn("the moz.yaml's directory, gfx/angle,", p)
+        self.assertIn("Bug 1 - fix scripts", p)
+        self.assertIn(SCRIPT_FIX_RESULT_FILE, p)
+        self.assertNotIn("{{", p)
+        self.assertIn("Updatebot", cmd.calls[0]["system_prompt"])
+
+    def test_old_format_and_no_verdict(self):
+        cmd = RecordingCommandProvider(stdout='{"is_error": false}', result_file_contents=None)
+        with tempfile.TemporaryDirectory() as d:
+            resolution = make_ai({}, cmd).fix_script_failure(library(uses_stages=False), PATCHES_STAGE, ["./mach"], "msg", cwd=d)
+        self.assertEqual(resolution, ("failure", ""))
+        self.assertIn("the `run-script` and `run-command` actions in its `vendoring` `update-actions`", cmd.calls[0]["prompt"])
 
 
 class TestLoadPrompt(unittest.TestCase):

@@ -189,7 +189,7 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
     def _hg(self, *args):
         return subprocess.run(["hg"] + list(args), cwd=self.repo, check=True, capture_output=True, text=True).stdout
 
-    def _make_repo(self, has_patches=False, generated=None, patch=FIX_PATCH, extra_upstream_files=None, post_patch_scripts=None, kept_files=None, stages=None, mozbuild_error=None):
+    def _make_repo(self, has_patches=False, generated=None, patch=FIX_PATCH, extra_upstream_files=None, post_patch_scripts=None, kept_files=None, stages=None, mozbuild_error=None, stage_scripts=None):
         """The in-tree library at upstream v1 (plus extra_upstream_files), with our patch
         (or list of patches, applied in order) applied if has_patches.
 
@@ -199,8 +199,11 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
 
         With stages, an OrderedDict of {stage name: list of patches}, the moz.yaml
         has vendoring stages instead, and each stage's patches are applied in turn.
-        mozbuild_error names a stage that can't edit moz.build files."""
+        mozbuild_error names a stage that can't edit moz.build files, and
+        stage_scripts ({stage name: {name: source}}) are scripts a later stage runs
+        after its patches."""
         patches = patch if isinstance(patch, list) else [patch]
+        stage_scripts = stage_scripts or {}
         post_patch_scripts = post_patch_scripts or {}
         kept_files = kept_files or {}
         manifest = "revision: v1\n"
@@ -219,6 +222,8 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
                     n += 1
                 if files:
                     manifest += "%s-patches: %s\n" % (name, " ".join(files))
+                if name in stage_scripts:
+                    manifest += "%s-scripts: %s\n" % (name, " ".join(stage_scripts[name]))
                 self.stages.append({'name': name, 'patches': files, 'title': None})
             patches = [p for stage_patches in stages.values() for p in stage_patches]
             has_patches = bool(patches)
@@ -230,11 +235,14 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
             manifest += "generated: %s\n" % " ".join(generated)
         if post_patch_scripts:
             manifest += "post-patch: %s\n" % " ".join(post_patch_scripts)
-        keep = list(post_patch_scripts) + list(kept_files) + list(POST_PATCH_OUTPUTS)
+        all_scripts = dict(post_patch_scripts)
+        for scripts in stage_scripts.values():
+            all_scripts.update(scripts)
+        keep = list(all_scripts) + list(kept_files) + list(POST_PATCH_OUTPUTS)
         if keep:
             manifest += "keep: %s\n" % " ".join(keep)
         write(os.path.join(self.repo, YAML_PATH), manifest)
-        for name, source in post_patch_scripts.items():
+        for name, source in all_scripts.items():
             write(os.path.join(self.repo, VENDOR_DIR, name), source)
             os.chmod(os.path.join(self.repo, VENDOR_DIR, name), 0o755)
         for name, contents in kept_files.items():
@@ -250,8 +258,8 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
         if has_patches:
             for p in patches:
                 subprocess.run(["patch", "-p1", "--batch", "--quiet", "-d", os.path.join(self.repo, VENDOR_DIR)], input=p, text=True, check=True)
-            for name in post_patch_scripts:
-                subprocess.run([os.path.join(self.repo, VENDOR_DIR, name)], cwd=os.path.join(self.repo, VENDOR_DIR), check=True)
+        for name in all_scripts:
+            subprocess.run([os.path.join(self.repo, VENDOR_DIR, name)], cwd=os.path.join(self.repo, VENDOR_DIR), check=True)
 
         shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendoring_hg", "fake_mach.py"), os.path.join(self.repo, "mach"))
         os.chmod(os.path.join(self.repo, "mach"), 0o755)
@@ -391,12 +399,12 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
         self.assertEqual(commits[1][1], prefixed(patch_changes), "Wrong changes in the patch commit")
         self._assert_tree_is_clean()
 
-    def _assert_patch_failed_cleanly(self, result, vendoring_changes, conflict=True):
+    def _assert_patch_failed_cleanly(self, result, vendoring_changes, ai_kind='patches'):
         """Got past the spurious-update check (a job, and a correct vendoring commit),
-        then the patches (or, if not conflict, a post-patch action) failed, leaving a
-        clean tree. Only a patch conflict is handed to the (mocked, failing) AI."""
+        then the patches (or, if ai_kind is 'script', a post-patch script) failed,
+        and the (mocked, failing) AI couldn't fix them, leaving a clean tree."""
         self.assertIsNotNone(result.job, "Didn't create a job")
-        self.assertEqual(result.ai_calls, 1 if conflict else 0, "Wrong number of AI conflict resolutions")
+        self.assertEqual([r['kind'] for r in result.ai_requests], [ai_kind], "Wrong AI requests")
         self.assertEqual(result.job.status, JOBSTATUS.DONE)
         self.assertEqual(result.job.outcome, JOBOUTCOME.COULD_NOT_PATCH)
         self.assertEqual(len(result.filed_bugs), 1)
@@ -746,14 +754,15 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
                                      {"lib.c": "M", "api.pb.h": "A", "more.pb.h": "A"})
 
     # Upstream adds a file the script doesn't know about, so (like libjpeg's update.py)
-    # it fails, after half-writing its output. Nothing it wrote may be left behind.
+    # it fails, after half-writing its output. The AI is asked to fix it, and can't;
+    # nothing the script wrote may be left behind.
     @logEntryExitHeaderLine
     def testPostPatchScriptFails(self):
         self._make_repo(has_patches=True, post_patch_scripts={"check_sources.py": CHECK_SOURCES_SCRIPT},
                         kept_files={"known_sources.txt": "lib.c\nutil.c\nold.c\n"})
         self._add_upstream(NEW_VERSION, dict(self.v1, **{"new.c": "int added_upstream;\n"}))
 
-        self._assert_patch_failed_cleanly(self._run(), {"moz.yaml": "M", "lib.c": "M", "new.c": "A"}, conflict=False)
+        self._assert_patch_failed_cleanly(self._run(), {"moz.yaml": "M", "lib.c": "M", "new.c": "A"}, ai_kind='script')
 
     # Someone running Updatebot in their own checkout may have shelved changes;
     # Updatebot only ever cleans up its own shelf.
@@ -1057,6 +1066,60 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
         self.assertEqual(len(result.exceptions), 1, "Not reported to Sentry")
         self.assertIn("made 2 commits on top of ours", str(result.exceptions[0]))
         self.assertFalse(any("resolved conflicts" in c for c in result.comments), "Said the AI resolved the conflicts")
+        self._assert_tree_is_clean()
+
+    # A stage's script fails with the new version: the AI fixes it, and its fix goes
+    # before that stage's commit
+    @logEntryExitHeaderLine
+    def testStagesScriptFailureFixedByAI(self):
+        self._make_repo(stages=OrderedDict([("fetch", []), ("generate", [])]),
+                        stage_scripts={"generate": {"check_sources.py": CHECK_SOURCES_SCRIPT}},
+                        kept_files={"known_sources.txt": "lib.c\nutil.c\nold.c\n"})
+        self._add_upstream(NEW_VERSION, dict(self.v1, **{"new.c": "int added_upstream;\n"}))
+
+        def teach_the_script(cwd, commit_message):
+            self.assertEqual(self._hg("status"), "", "The AI should start from a clean working directory")
+            write(os.path.join(self.repo, VENDOR_DIR, "known_sources.txt"), "lib.c\nutil.c\nold.c\nnew.c\n")
+            self._hg("commit", "-q", "-m", commit_message)
+        self.ai_fix = teach_the_script
+
+        result = self._run()
+
+        self.assertEqual([(r['kind'], r['stage_name']) for r in result.ai_requests], [('script', 'generate')])
+        self.assertEqual(result.ai_requests[0]['stage_command'], "./mach vendor %s --stage 2" % YAML_PATH)
+        self.assertEqual(result.job.status, JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS)
+        commits = self._new_commits()
+        self.assertEqual([c[0] for c in commits], [
+            "Bug %d - Update fakelib to %s" % (BUG_ID, NEW_VERSION),
+            "Bug %d - Update fakelib vendoring scripts to work with the new version" % BUG_ID,
+            "Bug %d - Stage generate for fakelib" % BUG_ID])
+        self.assertEqual(commits[1][1], {VENDOR_DIR + "/known_sources.txt": "M"})
+        self.assertEqual(commits[2][1], {VENDOR_DIR + "/sources.mozbuild": "M"})
+        self.assertIn("new.c", self._vendored(self._new_commit_nodes()[2], "sources.mozbuild"))
+        self.assertEqual([p.purpose for p in result.job.phab_revisions],
+                         ['vendoring commit', 'script fix commit', "'generate' stage commit"])
+        self.assertTrue(any("fixed the scripts that failed" in c for c in result.comments), result.comments)
+        self._assert_tree_is_clean()
+
+    # The AI's fix to the script doesn't work: reported, and nothing left behind
+    @logEntryExitHeaderLine
+    def testStagesScriptFailureTheAICantFix(self):
+        self._make_repo(stages=OrderedDict([("fetch", []), ("generate", [])]),
+                        stage_scripts={"generate": {"check_sources.py": CHECK_SOURCES_SCRIPT}},
+                        kept_files={"known_sources.txt": "lib.c\nutil.c\nold.c\n"})
+        self._add_upstream(NEW_VERSION, dict(self.v1, **{"new.c": "int added_upstream;\n"}))
+
+        def wrong_fix(cwd, commit_message):
+            write(os.path.join(self.repo, VENDOR_DIR, "known_sources.txt"), "lib.c\nutil.c\nold.c\nnew.h\n")
+            self._hg("commit", "-q", "-m", commit_message)
+        self.ai_fix = wrong_fix
+
+        result = self._run()
+
+        self.assertEqual(result.ai_calls, 1)
+        self.assertEqual(result.job.status, JOBSTATUS.DONE)
+        self.assertEqual(result.job.outcome, JOBOUTCOME.COULD_NOT_PATCH)
+        self.assertTrue(any("even after the AI's fix" in c for c in result.comments), result.comments)
         self._assert_tree_is_clean()
 
     # The AI's fix doesn't apply either: reported, and nothing left behind

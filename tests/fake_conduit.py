@@ -28,7 +28,10 @@ class ConduitError(Exception):
 
 
 class FakeConduit:
-    def __init__(self):
+    def __init__(self, max_request_bytes=None):
+        # Like Phabricator's PHP post_max_size: a larger request gets a warning page
+        # instead of a Conduit response
+        self.max_request_bytes = max_request_bytes
         self.calls = []
         self.diffs = {}
         self.revisions = {}
@@ -56,7 +59,18 @@ class FakeConduit:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length).decode()
+                if conduit.max_request_bytes is not None and length > conduit.max_request_bytes:
+                    conduit.calls.append((self.path.split("/api/", 1)[-1], None))
+                    out = ("<br />\n<b>Warning</b>:  PHP Request Startup: POST Content-Length of %d bytes exceeds "
+                           "the limit of %d bytes in <b>Unknown</b> on line <b>0</b><br />\n" % (length, conduit.max_request_bytes)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=UTF-8")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
                 form = urllib.parse.parse_qs(body)
                 params = json.loads(form.get("params", ["{}"])[0])
                 params.pop("__conduit__", None)
@@ -164,7 +178,7 @@ class FakeConduit:
             revision_id = len(self.revisions) + 1
             revision = {"id": revision_id, "phid": "PHID-DREV-%020d" % revision_id, "title": "", "summary": "",
                         "authorPHID": USER_PHID, "status": "needs-review", "diffPHIDs": [], "bugzilla.bug-id": "",
-                        "parents": [], "reviewers": []}
+                        "parents": [], "reviewers": [], "comments": []}
             self.revisions[revision_id] = revision
         for xaction in params["transactions"]:
             kind, value = xaction["type"], xaction.get("value")
@@ -174,6 +188,8 @@ class FakeConduit:
                 revision["diffPHIDs"].append(value)
             elif kind == "parents.add":
                 revision["parents"].extend(value)
+            elif kind == "comment":
+                revision["comments"].append(value)
             elif kind == "reviewers.add":
                 revision["reviewers"].extend(v for v in value if v not in revision["reviewers"])
             elif kind == "abandon":

@@ -52,6 +52,13 @@ def firefox_arcconfig(conduit_url):
     return dict(arcconfig, **{"phabricator.uri": conduit_url})
 
 
+def arc_has_less_context():
+    # Whether arc has the image's patch putting back --less-context
+    workflow = os.path.join(os.path.dirname(os.path.realpath(ARC)), "..", "src", "workflow", "ArcanistDiffWorkflow.php")
+    with open(workflow) as f:
+        return "'less-context' => array(" in f.read()
+
+
 def arc_marks_non_utf8_files_binary():
     # Whether arc has the image's patch to accept its non-UTF-8 prompt without a TTY
     workflow = os.path.join(os.path.dirname(os.path.realpath(ARC)), "..", "src", "workflow", "ArcanistDiffWorkflow.php")
@@ -60,10 +67,13 @@ def arc_marks_non_utf8_files_binary():
 
 
 @unittest.skipUnless(ARC or REQUIRED, "arc isn't installed; see tests/setup_real_arc.py")
-class TestRealArc(unittest.TestCase):
+class RealArcTestCase(unittest.TestCase):
+    # A limit on Conduit requests, for tests that need one
+    max_request_bytes = None
+
     def setUp(self):
         self.assertTrue(ARC, "UPDATEBOT_REAL_ARC=required, but arc isn't on the PATH")
-        self.conduit = FakeConduit().start()
+        self.conduit = FakeConduit(max_request_bytes=self.max_request_bytes).start()
         self.addCleanup(self.conduit.stop)
 
         self.dir = tempfile.mkdtemp()
@@ -128,7 +138,17 @@ class TestRealArc(unittest.TestCase):
     def revision(self, revision_id):
         return self.conduit.revisions[int(revision_id)]
 
-    # ==================================================================
+    HUGE_FILE = "".join("#define LINE_%d %d\n" % (i, i) for i in range(250000))
+
+    def report_less_context(self):
+        has_it = arc_has_less_context()
+        # So CI's log shows which behaviour the image's arc has
+        print("arc %s the image's patch putting back --less-context" % ("has" if has_it else "doesn't have"), flush=True)
+        return has_it
+
+
+@unittest.skipUnless(ARC or REQUIRED, "arc isn't installed; see tests/setup_real_arc.py")
+class TestRealArc(RealArcTestCase):
     def testSubmitOneCommit(self):
         self.write("lib/foo.c", "int foo = 2;\n")
         self.commit("Bug 123 - Update foo to abcdef")
@@ -201,14 +221,83 @@ class TestRealArc(unittest.TestCase):
             self.assertEqual(self.arc_diffs, 1, "Asked arc again, which would get the same question")
 
     def testDiffTooLarge(self):
-        self.write("lib/huge.h", "".join("#define LINE_%d %d\n" % (i, i) for i in range(250000)))
+        # A new file: every line is a change, so it's too large however little context there is
+        self.write("lib/huge.h", self.HUGE_FILE)
         self.commit("Bug 123 - Update foo to abcdef")
 
+        has_less_context = self.report_less_context()
         with self.assertRaises(DiffTooLargeError) as e:
             self.phab.submit_patches(123, 1)
-        self.assertIn("lib/huge.h", str(e.exception))
-        self.assertEqual(self.arc_diffs, 1, "Retried a diff that can never be submitted")
+        self.assertIn("With full context, arc diff won't submit lib/huge.h", str(e.exception))
+        if has_less_context:
+            self.assertIn("and with only a few lines of context, arc diff won't submit lib/huge.h", str(e.exception))
+        else:
+            self.assertIn("arc diff doesn't have the --less-context flag", str(e.exception))
+        self.assertEqual(self.arc_diffs, 2, "Should try with full context and with less, and not retry")
         self.assertEqual(self.conduit.revisions, {})
+        self.assertEqual(e.exception.submitted, [])
+
+    def testLargeFileSubmittedWithLessContext(self):
+        # A small change to a file too large to send whole. arc's full context is up to
+        # 32,767 lines either side, so the lines are long enough for that to be over 4 MiB.
+        contents = "".join("#define LINE_%06d \"%s\"\n" % (i, "x" * 80) for i in range(70000))
+        self.write("lib/huge.h", contents)
+        self.commit("Add a huge header")
+        self.write("lib/huge.h", contents.replace("#define LINE_035000", "#define LINE_CHANGED"))
+        self.commit("Bug 123 - Update foo to abcdef")
+
+        if not self.report_less_context():
+            with self.assertRaises(DiffTooLargeError):
+                self.phab.submit_patches(123, 1)
+            return
+        (revision,) = self.phab.submit_patches(123, 1)
+
+        self.assertEqual(self.arc_diffs, 2)
+        hunks = self.conduit.diffs[1]["changes"]["lib/huge.h"]["hunks"]
+        self.assertLess(sum(len(h["corpus"]) for h in hunks), 1000, "Sent more than a few lines of context")
+        self.assertEqual(self.revision(revision)["bugzilla.bug-id"], "123")
+        self.assertEqual(len(self.revision(revision)["comments"]), 1)
+        self.assertIn("only a few lines of context", self.revision(revision)["comments"][0])
+
+
+@unittest.skipUnless(ARC or REQUIRED, "arc isn't installed; see tests/setup_real_arc.py")
+class TestRealArcRequestLimit(RealArcTestCase):
+    """Against a Phabricator that refuses requests over a limit, like its PHP does
+    (Mozilla's is 32 MiB)."""
+    max_request_bytes = 200000
+
+    def testRequestTooLargeSubmittedWithLessContext(self):
+        # About 125 KB whole, which arc's encoding puts over the limit, and a one-line change
+        contents = "".join("int value_%d = %d;\n" % (i, i) for i in range(6000))
+        self.write("lib/big.c", contents)
+        self.commit("Add a big file")
+        self.write("lib/big.c", contents.replace("int value_10 = 10;", "int value_10 = 11;"))
+        self.commit("Bug 123 - Update foo to abcdef")
+
+        if not self.report_less_context():
+            with self.assertRaises(DiffTooLargeError) as e:
+                self.phab.submit_patches(123, 1)
+            self.assertIn("Phabricator refused arc's request", str(e.exception))
+            return
+        (revision,) = self.phab.submit_patches(123, 1)
+
+        self.assertEqual(self.arc_diffs, 2)
+        self.assertIn(("differential.creatediff", None), self.conduit.calls, "The full-context request wasn't refused")
+        self.assertIn("only a few lines of context", self.revision(revision)["comments"][0])
+
+    def testCommitsBelowTheTooLargeOneAreKept(self):
+        self.write("lib/foo.c", "int foo = 2;\n")
+        self.commit("Bug 123 - Update foo to abcdef")
+        # Every line a change, so too large either way
+        self.write("lib/big.c", "".join("int value_%d = %d;\n" % (i, i) for i in range(20000)))
+        self.commit("Bug 123 - Apply mozilla patches for foo")
+
+        with self.assertRaises(DiffTooLargeError) as e:
+            self.phab.submit_patches(123, 2)
+
+        self.assertEqual(e.exception.submitted, ["1"])
+        self.assertEqual(self.revision(1)["bugzilla.bug-id"], "123")
+        self.assertEqual(list(self.conduit.revisions), [1])
 
 
 if __name__ == '__main__':

@@ -899,20 +899,34 @@ class TestFunctionality(SimpleLoggingTest):
         finally:
             self._cleanup(u, expected_values)
 
-    # Create -> ./mach vendor -> commit -> try run -> arc diff refuses a file over 4 MiB
-    @logEntryExitHeaderLine
-    def testPhabSubmitDiffTooLarge(self):
-        library_filter = 'dav1d'
-        phab_calls = [0]
+    # What arc diff prints before aborting when stdin isn't a TTY
+    ARC_FILE_TOO_LARGE = (1, "Linting...\nNo lint engine configured for this project.\n\n\n"
+                             "    Diff for 'third_party/perfetto/sdk/perfetto.h' with context is 7,509,036\n"
+                             "    bytes in length. Generally, source changes should not be this large. If\n"
+                             "    the file is not a text file, you can mark it 'binary'. Mark this file as\n"
+                             "    'binary' and continue? [y/N] ")
+    # What arc diff prints when Phabricator's PHP refuses its request (with Mozilla's
+    # patch to show a response that isn't JSON)
+    ARC_REQUEST_TOO_LARGE = (1, "Linting...\nNo lint engine configured for this project.\n Exception \n"
+                                "Host returned HTTP/200, but invalid JSON data in response to a Conduit method call (differential.creatediff).\n"
+                                "Response body (160 bytes, up to 4096 shown):\n<br />\n<b>Warning</b>:  PHP Request Startup: POST Content-Length "
+                                "of 53672412 bytes exceeds the limit of 33554432 bytes in <b>Unknown</b> on line <b>0</b><br />\n")
+    ARC_WITHOUT_LESS_CONTEXT = (1, "Usage Exception: Unknown argument 'less-context'. Try 'arc help'.\n")
 
-        def phab_submit():
-            phab_calls[0] += 1
-            # What arc diff prints before aborting when stdin isn't a TTY
-            return (1, "Linting...\nNo lint engine configured for this project.\n\n\n"
-                       "    Diff for 'third_party/perfetto/sdk/perfetto.h' with context is 7,509,036\n"
-                       "    bytes in length. Generally, source changes should not be this large. If\n"
-                       "    the file is not a text file, you can mark it 'binary'. Mark this file as\n"
-                       "    'binary' and continue? [y/N] ")
+    def _run_phab_submit(self, library_filter, responses, two_phab_revisions=False, command_callbacks={}, phab_comment_output=CONDUIT_EDIT_OUTPUT):
+        """Run a job whose arc diffs give responses, a function of how many arc diffs
+        ran before and the command. Returns the job, the arc diff commands, the bug
+        comments and the Phabricator comments."""
+        arc_diffs = []
+        phab_comments = []
+
+        def phab_submit(cmd):
+            arc_diffs.append(cmd)
+            return responses(len(arc_diffs) - 1, cmd)
+
+        def phab_comment(cmd):
+            phab_comments.append(cmd)
+            return phab_comment_output
 
         (u, expected_values, _check_jobs) = self._setup(
             library_filter,
@@ -920,18 +934,121 @@ class TestFunctionality(SimpleLoggingTest):
             lambda: 50,  # get_filed_bug_id_func,
             lambda b: {},  # filed_bug_ids_func
             AssertFalse,  # treeherder_response
-            command_callbacks={'phab_submit': phab_submit}
+            two_phab_revisions=two_phab_revisions,
+            command_callbacks=dict(command_callbacks, phab_submit=phab_submit, phab_comment=phab_comment)
         )
+        comments = []
+        original_comment_on_bug = u.bugzillaProvider.comment_on_bug
+        u.bugzillaProvider.comment_on_bug = lambda bug_id, comment, *args, **kwargs: (comments.append(comment), original_comment_on_bug(bug_id, comment, *args, **kwargs))
         try:
             u.run(library_filter=library_filter)
-
-            self.assertEqual(phab_calls[0], 1, "Retried arc diff for a diff that can never be submitted")
             lib = [lib for lib in u.libraryProvider.get_libraries(u.config_dictionary['General']['gecko-path']) if library_filter in lib.name][0]
-            j = u.dbProvider.get_job(lib, expected_values.library_new_version_id())
-            self.assertEqual(JOBSTATUS.DONE, j.status, "Expected status JOBSTATUS.DONE, got status %s" % (j.status.name))
-            self.assertEqual(JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, j.outcome, "Expected outcome JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, got outcome %s" % (j.outcome.name))
+            return u.dbProvider.get_job(lib, expected_values.library_new_version_id()), arc_diffs, comments, phab_comments
         finally:
+            u.bugzillaProvider.comment_on_bug = original_comment_on_bug
             self._cleanup(u, expected_values)
+
+    # Create -> ./mach vendor -> commit -> try run -> arc diff refuses a file over 4 MiB,
+    # with full context and with less -> the try run is still reported
+    @logEntryExitHeaderLine
+    def testPhabSubmitDiffTooLarge(self):
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit('dav1d', lambda n, cmd: self.ARC_FILE_TOO_LARGE)
+
+        self.assertEqual(len(arc_diffs), 2, "Should try once with full context and once with less, and not retry")
+        self.assertNotIn("--less-context", arc_diffs[0])
+        self.assertIn("--less-context", arc_diffs[1])
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status, "Gave up on the try run, got status %s" % j.status.name)
+        self.assertEqual(j.phab_revisions, [])
+        too_large = [c for c in comments if "because it's too large" in c]
+        self.assertEqual(len(too_large), 1, comments)
+        self.assertIn("With full context, arc diff won't submit third_party/perfetto/sdk/perfetto.h", too_large[0])
+        self.assertIn("and with only a few lines of context, arc diff won't submit", too_large[0])
+        self.assertIn("moz-phab submit --less-context", too_large[0])
+        self.assertIn("I'll still report the results of the try run here.", too_large[0])
+        self.assertEqual(phab_comments, [])
+
+    # Create -> ./mach vendor -> commit -> try run -> Phabricator refuses arc's request
+    # with full context -> submitted with less context
+    @logEntryExitHeaderLine
+    def testPhabSubmitTooLargeSubmittedWithLessContext(self):
+        def responses(n, cmd):
+            return self.ARC_REQUEST_TOO_LARGE if "--less-context" not in cmd else ARC_OUTPUT % (83050, 83050)
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit('dav1d', responses)
+
+        self.assertEqual(len(arc_diffs), 2)
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status)
+        self.assertEqual(JOBOUTCOME.PENDING, j.outcome)
+        self.assertEqual([(p.revision, p.purpose) for p in j.phab_revisions], [(83050, 'vendoring commit')])
+        self.assertFalse(any("too large" in c for c in comments), comments)
+        self.assertEqual(len(phab_comments), 1)
+        self.assertIn("only a few lines of context", phab_comments[0])
+        self.assertIn("83050", phab_comments[0])
+
+    # Commenting on the revision fails: it's only a note, so the revision is kept
+    @logEntryExitHeaderLine
+    def testPhabSubmitWithLessContextWhenTheNoteFails(self):
+        def responses(n, cmd):
+            return self.ARC_REQUEST_TOO_LARGE if "--less-context" not in cmd else ARC_OUTPUT % (83050, 83050)
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit(
+            'dav1d', responses,
+            phab_comment_output='{"error":"ERR-CONDUIT-CORE","errorMessage":"Phabricator is having a bad day.","response":null}')
+
+        self.assertEqual(len(phab_comments), 3, "Should try the note three times")
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status, "Gave up on the try run, got status %s" % j.status.name)
+        self.assertEqual(JOBOUTCOME.PENDING, j.outcome)
+        self.assertEqual([(p.revision, p.purpose) for p in j.phab_revisions], [(83050, 'vendoring commit')])
+        self.assertFalse(any("submit to phabricator" in c or "too large" in c for c in comments), comments)
+
+    # The commit below the one that's too large is submitted, and kept
+    @logEntryExitHeaderLine
+    def testPhabSubmitTooLargeAfterAnEarlierCommit(self):
+        def responses(n, cmd):
+            return ARC_OUTPUT % (83050, 83050) if n == 0 else self.ARC_REQUEST_TOO_LARGE
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit('png', responses, two_phab_revisions=True,
+                                                                      command_callbacks={'patch': lambda cmd: ""})
+
+        self.assertEqual(len(arc_diffs), 3)
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status)
+        self.assertEqual([(p.revision, p.purpose) for p in j.phab_revisions], [(83050, 'vendoring commit')])
+        too_large = [c for c in comments if "because it's too large" in c]
+        self.assertEqual(len(too_large), 1, comments)
+        self.assertIn("Phabricator refused arc's request of 53,672,412 bytes, over its limit of 33,554,432 bytes", too_large[0])
+        self.assertIn("I did submit the commits before the one that was too large: D83050.", too_large[0])
+
+    # Linking up the commit below the one that's too large fails: it's kept anyway
+    @logEntryExitHeaderLine
+    def testPhabSubmitTooLargeWhenLinkingFails(self):
+        def responses(n, cmd):
+            return ARC_OUTPUT % (83050, 83050) if n == 0 else self.ARC_REQUEST_TOO_LARGE
+        associations = []
+
+        def phab_associate():
+            associations.append(1)
+            return '{"error":"ERR-CONDUIT-CORE","errorMessage":"Phabricator is having a bad day.","response":null}'
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit(
+            'png', responses, two_phab_revisions=True,
+            command_callbacks={'patch': lambda cmd: "", 'phab_associate': phab_associate})
+
+        self.assertEqual(len(associations), 3, "Should try associating the revision with the bug three times")
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status, "Gave up on the try run, got status %s" % j.status.name)
+        self.assertEqual([(p.revision, p.purpose) for p in j.phab_revisions], [(83050, 'vendoring commit')])
+        too_large = [c for c in comments if "because it's too large" in c]
+        self.assertEqual(len(too_large), 1, comments)
+        self.assertIn("I did submit the commits before the one that was too large: D83050.", too_large[0])
+        self.assertFalse(any("submit to phabricator" in c for c in comments), comments)
+
+    # arc without Mozilla's patch doesn't have --less-context: given up on at once
+    @logEntryExitHeaderLine
+    def testPhabSubmitTooLargeWithoutLessContext(self):
+        def responses(n, cmd):
+            return self.ARC_REQUEST_TOO_LARGE if "--less-context" not in cmd else self.ARC_WITHOUT_LESS_CONTEXT
+        j, arc_diffs, comments, phab_comments = self._run_phab_submit('dav1d', responses)
+
+        self.assertEqual(len(arc_diffs), 2, "Retried arc diff with a flag it doesn't have")
+        self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status)
+        too_large = [c for c in comments if "because it's too large" in c]
+        self.assertEqual(len(too_large), 1, comments)
+        self.assertIn("arc diff doesn't have the --less-context flag", too_large[0])
 
     # Create -> ./mach vendor -> commit -> try run -> arc diff asks whether to mark files as binary
     @logEntryExitHeaderLine

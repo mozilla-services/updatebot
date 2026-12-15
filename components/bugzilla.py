@@ -187,15 +187,17 @@ the try run I would have, with:
 """ % (reason, try_command)
 
     @staticmethod
-    def COULD_NOT_SUBMIT_DIFF_TOO_LARGE(library, revision, errormessage):
-        return """
-I couldn't submit this update to Phabricator: %s
-
-You'll need to submit it yourself. You can recreate my patch locally with
-`%s` and submit it with `moz-phab`.
-
-Updatebot will be unable to do anything more for this library version.
-""" % (errormessage, CommentTemplates.VENDOR_COMMAND(library, revision))
+    def COULD_NOT_SUBMIT_DIFF_TOO_LARGE(library, revision, errormessage, submitted=(), awaiting_try=False):
+        s = "I couldn't submit this update to Phabricator, because it's too large. %s\n\n" % errormessage
+        if submitted:
+            s += "I did submit the commits before the one that was too large: %s.\n\n" % ", ".join("D%s" % r for r in submitted)
+        s += ("You'll need to submit the rest yourself. You can recreate my patch locally with `%s`, "
+              "and `moz-phab submit --less-context` sends less of each file.\n\n" % CommentTemplates.VENDOR_COMMAND(library, revision))
+        if awaiting_try:
+            s += "I'll still report the results of the try run here."
+        else:
+            s += "Updatebot will be unable to do anything more for this library version."
+        return s
 
     @staticmethod
     def COULD_NOT_GENERAL_ERROR(action, errormessage=None):

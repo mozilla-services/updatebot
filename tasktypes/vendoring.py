@@ -412,8 +412,20 @@ class VendorTaskRunner(BaseTaskRunner):
             for revision, purpose in zip(phab_revisions, purposes):
                 self.dbProvider.add_phab_revision(created_job, revision, purpose)
         except DiffTooLargeError as e:
-            VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, CommentTemplates.COULD_NOT_SUBMIT_DIFF_TOO_LARGE(library, new_version, str(e)))
             self.logger.log(str(e), level=LogLevel.Warning)
+            # The commits below the one too large to submit were submitted
+            purposes = [CommitTemplates.PHAB_REVISION_PURPOSE(library, c) for c in commits]
+            for revision, purpose in zip(e.submitted, purposes):
+                self.dbProvider.add_phab_revision(created_job, revision, purpose)
+            comment = CommentTemplates.COULD_NOT_SUBMIT_DIFF_TOO_LARGE(
+                library, new_version, str(e), e.submitted,
+                awaiting_try=created_job.status == JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS)
+            if created_job.status == JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS:
+                # The try run is still worth reporting, so the job carries on without
+                # the rest of its revisions
+                self.bugzillaProvider.comment_on_bug(created_job.bugzilla_id, comment, needinfo=library.maintainer_bz)
+            else:
+                VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, comment)
         except Exception as e:
             errormessage = str(e) if isinstance(e, ArcNeedsInputError) else None
             VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, CommentTemplates.COULD_NOT_GENERAL_ERROR("submit to phabricator.", errormessage))

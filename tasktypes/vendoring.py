@@ -17,7 +17,7 @@ from apis.phabricator import ArcNeedsInputError, DiffTooLargeError
 from apis.taskcluster import Classification, TryPushNotFoundError, TryTreeClosedError
 from components.bugzilla import CommentTemplates
 from components.mach_vendor import VendorResult
-from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBTYPE
+from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBTYPE, JOBNOTETYPE, JOBNOTESUBTYPE
 from components.logging import LogLevel, logEntryExit, logEntryExitNoArgs
 from components.scmprovider import CommitTemplates
 
@@ -183,6 +183,9 @@ class VendorTaskRunner(BaseTaskRunner):
 
         created_job.bugzilla_id = self.bugzillaProvider.file_bug(library, CommentTemplates.UPDATE_SUMMARY(library, new_version, timestamp), bug_description, task.cc, blocks=task.blocking)
         self.dbProvider.update_job_add_bug_id(created_job, created_job.bugzilla_id)
+        if license_files:
+            self.dbProvider.add_job_note(created_job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.LICENSE_CHANGED,
+                                         "This update changes license files (%s), so check that the license in moz.yaml is still correct." % ", ".join(license_files))
         for chunk in commit_chunks[1:]:
             self.bugzillaProvider.comment_on_bug(created_job.bugzilla_id, chunk)
 
@@ -243,6 +246,9 @@ class VendorTaskRunner(BaseTaskRunner):
 
         self.bugzillaProvider.comment_on_bug(job.bugzilla_id, CommentTemplates.AI_RESOLVED_PATCH_CONFLICTS(outcome, details),
                                              needinfo=library.maintainer_bz if outcome == "uncertain success" else None)
+        if outcome == "uncertain success":
+            self.dbProvider.add_job_note(job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.AI_UNCERTAIN,
+                                         "Updatebot's AI assistant needed judgement to fix the patches of the '%s' vendoring stage, so review its fix carefully; its comment above explains it." % stage['name'])
         return True
 
     # ====================================================================
@@ -369,6 +375,8 @@ class VendorTaskRunner(BaseTaskRunner):
                 if not created_job:
                     created_job = create_job_and_file_bug()
                 self.bugzillaProvider.comment_on_bug(created_job.bugzilla_id, CommentTemplates.COULD_NOT_VENDOR_ALL_FILES(library, new_version, msg))
+                self.dbProvider.add_job_note(created_job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.MOZBUILD_ERROR,
+                                             "The '%s' vendoring stage couldn't add or remove every file in moz.build files, so a file it added may not be built at all, whatever the try run says. The comment about it above lists them." % stage['name'])
             index += 1
 
         # Check for spurious update -----------
@@ -424,6 +432,8 @@ class VendorTaskRunner(BaseTaskRunner):
                 # The try run is still worth reporting, so the job carries on without
                 # the rest of its revisions
                 self.bugzillaProvider.comment_on_bug(created_job.bugzilla_id, comment, needinfo=library.maintainer_bz)
+                self.dbProvider.add_job_note(created_job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED,
+                                             CommentTemplates.NOTE_NOT_ALL_SUBMITTED(purposes[len(e.submitted):]))
             else:
                 VendoringUtilities.give_up(self, created_job, library, JOBOUTCOME.COULD_NOT_SUBMIT_TO_PHAB, comment)
         except Exception as e:
@@ -717,7 +727,7 @@ class VendorTaskRunner(BaseTaskRunner):
                 self.logger.log("The retrigger of builds that failed with known intermittents failed, so treating them as build failures.", level=LogLevel.Warning)
 
         if failed_builds:
-            self.bugzillaProvider.comment_on_bug(existing_job.bugzilla_id, CommentTemplates.DONE_BUILD_FAILURE(library, existing_job.version), needinfo=library.maintainer_bz if existing_job.bugzilla_is_open else None)
+            self.bugzillaProvider.comment_on_bug(existing_job.bugzilla_id, CommentTemplates.DONE_BUILD_FAILURE(library, existing_job.version) + CommentTemplates.JOB_NOTES(existing_job.notes_of_type(JOBNOTETYPE.JOB_DONE)), needinfo=library.maintainer_bz if existing_job.bugzilla_is_open else None)
             if not existing_job.relinquished:
                 for p in existing_job.phab_revisions:
                     try:
@@ -795,7 +805,7 @@ class VendorTaskRunner(BaseTaskRunner):
 
         self.bugzillaProvider.comment_on_bug(
             existing_job.bugzilla_id,
-            CommentTemplates.DONE_UNCLASSIFIED_FAILURE(comment, library, existing_job.version),
+            CommentTemplates.DONE_UNCLASSIFIED_FAILURE(comment, library, existing_job.version) + CommentTemplates.JOB_NOTES(existing_job.notes_of_type(JOBNOTETYPE.JOB_DONE)),
             needinfo=library.maintainer_bz if existing_job.bugzilla_is_open else None,
             assignee=(existing_job.bugzilla_assignee or library.maintainer_bz) if existing_job.bugzilla_is_open else None)
 
@@ -814,7 +824,7 @@ class VendorTaskRunner(BaseTaskRunner):
 
         self.bugzillaProvider.comment_on_bug(
             existing_job.bugzilla_id,
-            CommentTemplates.DONE_CLASSIFIED_FAILURE(comment, library, existing_job.version),
+            CommentTemplates.DONE_CLASSIFIED_FAILURE(comment, library, existing_job.version) + CommentTemplates.JOB_NOTES(existing_job.notes_of_type(JOBNOTETYPE.JOB_DONE)),
             assignee=(existing_job.bugzilla_assignee or library.maintainer_bz) if existing_job.bugzilla_is_open else None)
 
         self.dbProvider.update_job_status(existing_job, JOBSTATUS.DONE, JOBOUTCOME.CLASSIFIED_FAILURES)
@@ -837,9 +847,10 @@ class VendorTaskRunner(BaseTaskRunner):
     def _process_success(self, library, task, existing_job, comment_lines):
         self.logger.log("All jobs completed and we got a clean try run!", level=LogLevel.Info)
 
+        ready_to_land = not any(n.subtype in JOBNOTESUBTYPE.BLOCKS_LANDING for n in existing_job.notes_of_type(JOBNOTETYPE.JOB_DONE))
         self.bugzillaProvider.comment_on_bug(
             existing_job.bugzilla_id,
-            CommentTemplates.DONE_ALL_SUCCESS(),
+            CommentTemplates.DONE_ALL_SUCCESS(ready_to_land) + CommentTemplates.JOB_NOTES(existing_job.notes_of_type(JOBNOTETYPE.JOB_DONE)),
             assignee=(existing_job.bugzilla_assignee or library.maintainer_bz) if existing_job.bugzilla_is_open else None)
 
         self.dbProvider.update_job_status(existing_job, JOBSTATUS.DONE, JOBOUTCOME.ALL_SUCCESS)

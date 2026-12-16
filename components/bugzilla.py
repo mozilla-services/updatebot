@@ -154,16 +154,46 @@ careful inspection - *not* a rubberstamp.
 """ % CommentTemplates.VENDOR_COMMAND(library, revision)
 
     @staticmethod
-    def DONE_ALL_SUCCESS():
+    def DONE_ALL_SUCCESS(ready_to_land=True):
+        if ready_to_land:
+            passing = "Anyway, I've done all I can, so I'm passing to you to review and land the patch."
+        else:
+            passing = ("Anyway, I've done all I can, so I'm passing to you to review the patch, but what's on\n"
+                       "Phabricator isn't ready to land as it is; see below.")
         return """
 All the jobs in the try run succeeded. Like literally all of them, there weren't
 even any intermittents. That is pretty surprising to me, so maybe you should double
 check to make sure I didn't misinterpret things and that the correct tests ran...
 
-Anyway, I've done all I can, so I'm passing to you to review and land the patch.
+%s
 When reviewing, please note that this is external code, which needs a full and
 careful inspection - *not* a rubberstamp.
-"""
+""" % passing
+
+    @staticmethod
+    def NOTE_NOT_ALL_SUBMITTED(missing):
+        # missing is the purposes of the commits that aren't on Phabricator: the first
+        # was too large to submit, and the ones after it weren't tried
+        def the(purposes):
+            purposes = ["the " + p for p in purposes]
+            return purposes[0] if len(purposes) == 1 else ", ".join(purposes[:-1]) + " and " + purposes[-1]
+        s = "Not all of this update's commits are on Phabricator: %s was too large to submit" % the(missing[:1])
+        if len(missing) > 1:
+            s += ", so neither it nor the %s after it (%s) %s submitted" % (
+                "commit" if len(missing) == 2 else "commits", the(missing[1:]), "was" if len(missing) == 2 else "were")
+        s += (". The try run tested every commit, so submit %s too (`moz-phab submit --less-context` sends less of each "
+              "file), and land them all together." % ("it" if len(missing) == 1 else "them"))
+        return s
+
+    @staticmethod
+    def JOB_NOTES(notes):
+        # What the bug was told earlier in the job, for the comment that ends it
+        if not notes:
+            return ""
+        s = "\nAlso, from earlier in this update:\n\n"
+        for n in notes:
+            s += "- %s\n" % n.note
+        return s
 
     @staticmethod
     def COULD_NOT_VENDOR(library, revision, errormessage):

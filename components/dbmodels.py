@@ -84,6 +84,10 @@ def transform_job_and_try_results_into_objects(rows):
             new = PhabRevision(r, column_prefix='phab_revision_')
             if not any([t for t in jobs[r['id']].phab_revisions if t.id == new.id]):
                 jobs[r['id']].phab_revisions.append(new)
+        if r.get('note_id'):
+            new = JobNote(row=r, column_prefix='note_')
+            if not any([n for n in jobs[r['id']].notes if n.id == new.id]):
+                jobs[r['id']].notes.append(new)
 
     # Make sure the try runs are in ascending order. Uses a database-internal
     # key which is a bad practice, because what if the key turns into a guid
@@ -91,6 +95,7 @@ def transform_job_and_try_results_into_objects(rows):
     for j in jobs:
         jobs[j].try_runs.sort(key=lambda i: i.id)
         jobs[j].phab_revisions.sort(key=lambda i: i.id)
+        jobs[j].notes.sort(key=lambda i: i.id)
 
     job_list = list(jobs.values())
     job_list.sort(key=lambda x: (x.created, x.id), reverse=True)
@@ -124,12 +129,16 @@ class Job:
             self.ff_versions = set()
             self.phab_revisions = []
             self.try_runs = []
+            self.notes = []
 
     def get_try_run_ids(self):
         return ",".join([t.revision for t in self.try_runs])
 
     def get_phab_revision_ids(self):
         return ",".join([t.revision for t in self.phab_revisions])
+
+    def notes_of_type(self, note_type):
+        return [n for n in self.notes if n.type == note_type]
 
     def get_ff_versions(self):
         return ",".join(self.ff_versions)
@@ -145,6 +154,41 @@ class TryRun:
             self.revision = row[column_prefix + 'revision']
             self.job_id = row[column_prefix + 'job_id']
             self.purpose = row[column_prefix + 'purpose']
+
+
+class JOBNOTETYPE:
+    """Where a JobNote is repeated."""
+    # In the comment that ends the job: the try run's results, or a build failure
+    JOB_DONE = 'job-done'
+
+
+class JOBNOTESUBTYPE:
+    """What a JobNote is about: something the job's bug was told along the way."""
+    # Some of the job's commits aren't on Phabricator
+    NOT_ALL_SUBMITTED = 'not-all-submitted'
+    # A stage couldn't edit every moz.build file
+    MOZBUILD_ERROR = 'mozbuild-error'
+    # The AI's fix to a stage needed judgement
+    AI_UNCERTAIN = 'ai-uncertain'
+    # Upstream changed license files
+    LICENSE_CHANGED = 'license-changed'
+
+    # Notes that mean what's on Phabricator isn't ready to land
+    BLOCKS_LANDING = (NOT_ALL_SUBMITTED,)
+
+
+class JobNote:
+    def __init__(self, row=None, column_prefix='', **fields):
+        if row:
+            fields = {f: row[column_prefix + f] for f in ('id', 'job_id', 'type', 'subtype', 'note')}
+        self.id = fields.get('id')
+        self.job_id = fields.get('job_id')
+        self.type = fields.get('type')
+        self.subtype = fields.get('subtype')
+        self.note = fields.get('note')
+
+    def __repr__(self):
+        return "<JobNote %s/%s: %s>" % (self.type, self.subtype, self.note)
 
 
 class PhabRevision:

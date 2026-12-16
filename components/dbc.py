@@ -5,6 +5,7 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 from components.db import MySQLDatabase
+from components.dbmodels import JobNote
 from components.providerbase import BaseProvider, INeedsLoggingProvider
 from components.logging import LogLevel, logEntryExit
 
@@ -86,6 +87,12 @@ class DatabaseProvider(BaseProvider, INeedsLoggingProvider):
 
     def add_phab_revision(self, existing_job, phab_revision, phab_revision_type):
         return self.db.add_phab_revision(existing_job, phab_revision, phab_revision_type)
+
+    def add_job_note(self, existing_job, note_type, subtype, note):
+        """Record something the job's bug was told, to repeat later: note_type, one of
+        JOBNOTETYPE's, says where, and subtype, one of JOBNOTESUBTYPE's, what it is."""
+        note_id = self.db.add_job_note(existing_job, note_type, subtype, note)
+        existing_job.notes.append(JobNote(id=note_id, job_id=existing_job.id, type=note_type, subtype=subtype, note=note))
 
     def print(self, library_filter=None):
         def get_column_widths(objects, columns):

@@ -17,7 +17,7 @@ import pymysql
 # ==================================================================================
 
 
-CURRENT_DATABASE_CONFIG_VERSION = 17
+CURRENT_DATABASE_CONFIG_VERSION = 18
 
 CREATION_QUERIES = {
     "config": """
@@ -88,6 +88,16 @@ CREATION_QUERIES = {
         PRIMARY KEY (`id`)
       ) ENGINE = InnoDB;
       """,
+    "job_notes": """
+      CREATE TABLE `job_notes` (
+        `id` INT NOT NULL AUTO_INCREMENT,
+        `job_id` INT NOT NULL,
+        `type` VARCHAR(64) NOT NULL,
+        `subtype` VARCHAR(64) NOT NULL,
+        `note` TEXT NOT NULL,
+        PRIMARY KEY (`id`)
+      ) ENGINE = InnoDB DEFAULT CHARSET = UTF8MB4;
+      """,
 }
 
 # To support the --delete-database option, the key to this dictionary must be table_name|constraint_name
@@ -104,6 +114,8 @@ ALTER_QUERIES = {
         "ALTER TABLE phab_revisions ADD CONSTRAINT fk_phabrevision_job FOREIGN KEY (job_id) REFERENCES jobs(id)",
     'job_to_ff_version|fk_job_to_ff_version_job':
         "ALTER TABLE job_to_ff_version ADD CONSTRAINT fk_job_to_ff_version_job FOREIGN KEY (job_id) REFERENCES jobs(id)",
+    'job_notes|fk_jobnote_job':
+        "ALTER TABLE job_notes ADD CONSTRAINT fk_jobnote_job FOREIGN KEY (job_id) REFERENCES jobs(id)",
 }
 
 INSERTION_QUERIES = [
@@ -446,6 +458,12 @@ class MySQLDatabase(BaseProvider, INeedsLoggingProvider):
                         # The Taskcluster task of the Updatebot run that created the job
                         self._query_execute("ALTER TABLE `jobs` ADD COLUMN `task_id` VARCHAR(32) NULL AFTER `bugzilla_id`")
 
+                    if config_version <= 17 and CURRENT_DATABASE_CONFIG_VERSION >= 18:
+                        self.logger.log("Upgrading to database version 18", level=LogLevel.Warning)
+                        # What a job's bug was told along the way, which its last comment repeats
+                        self._query_execute(CREATION_QUERIES['job_notes'])
+                        self._query_execute(ALTER_QUERIES['job_notes|fk_jobnote_job'])
+
                     query = "UPDATE config SET v=%s WHERE k = 'database_version'"
                     args = (CURRENT_DATABASE_CONFIG_VERSION)
                     self._query_execute(query, args)
@@ -527,14 +545,22 @@ class MySQLDatabase(BaseProvider, INeedsLoggingProvider):
                 p.id as phab_revision_id,
                 j.id as phab_revision_job_id,
                 p.revision as phab_revision_revision,
-                p.purpose as phab_revision_purpose
+                p.purpose as phab_revision_purpose,
+
+                n.id as note_id,
+                j.id as note_job_id,
+                n.type as note_type,
+                n.subtype as note_subtype,
+                n.note as note_note
            FROM jobs as j
            LEFT OUTER JOIN job_to_ff_version as v
                ON j.id = v.job_id
            LEFT OUTER JOIN try_runs as t
                ON j.id = t.job_id
            LEFT OUTER JOIN phab_revisions as p
-               ON j.id = p.job_id """
+               ON j.id = p.job_id
+           LEFT OUTER JOIN job_notes as n
+               ON j.id = n.job_id """
         return query
 
     @logEntryExit
@@ -626,6 +652,12 @@ class MySQLDatabase(BaseProvider, INeedsLoggingProvider):
         self._query_execute(query, args)
 
     @logEntryExit
+    def add_job_note(self, existing_job, note_type, subtype, note):
+        query = "INSERT INTO job_notes(job_id, `type`, subtype, note) VALUES(%s, %s, %s, %s)"
+        args = (existing_job.id, note_type, subtype, note)
+        return self._query_execute(query, args)
+
+    @logEntryExit
     def delete_job(self, library=None, version=None, job_id=None):
         assert job_id or (library and version), "You must provide a way to delete a job"
 
@@ -639,6 +671,10 @@ class MySQLDatabase(BaseProvider, INeedsLoggingProvider):
             self._query_execute(query, args)
 
             query = "DELETE FROM job_to_ff_version WHERE job_id = %s"
+            args = (job_id)
+            self._query_execute(query, args)
+
+            query = "DELETE FROM job_notes WHERE job_id = %s"
             args = (job_id)
             self._query_execute(query, args)
 
@@ -668,6 +704,15 @@ class MySQLDatabase(BaseProvider, INeedsLoggingProvider):
                        FROM job_to_ff_version as v
                        INNER JOIN jobs as j
                           ON j.id = v.job_id
+                       WHERE j.library = %s
+                         AND j.version = %s"""
+            args = (library.name, version)
+            self._query_execute(query, args)
+
+            query = """DELETE n.*
+                       FROM job_notes as n
+                       INNER JOIN jobs as j
+                          ON j.id = n.job_id
                        WHERE j.library = %s
                          AND j.version = %s"""
             args = (library.name, version)

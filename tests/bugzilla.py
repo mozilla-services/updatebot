@@ -334,6 +334,28 @@ class TestBugzillaProvider(unittest.TestCase):
         ]:
             self.assertIn("`%s`" % command, comment)
 
+    def testJobNotes(self):
+        self.assertEqual(CommentTemplates.JOB_NOTES([]), "")
+        notes = [Struct(note="License files changed."), Struct(note="Not every commit is on Phabricator.")]
+        self.assertEqual(CommentTemplates.JOB_NOTES(notes),
+                         "\nAlso, from earlier in this update:\n\n- License files changed.\n- Not every commit is on Phabricator.\n")
+        self.assertIn("review and land the patch", CommentTemplates.DONE_ALL_SUCCESS())
+        self.assertNotIn("land the patch", CommentTemplates.DONE_ALL_SUCCESS(ready_to_land=False))
+        self.assertIn("isn't ready to land as it is", CommentTemplates.DONE_ALL_SUCCESS(ready_to_land=False))
+
+    def testNoteNotAllSubmitted(self):
+        # Only the first missing commit was too large; the ones after it weren't tried
+        one = CommentTemplates.NOTE_NOT_ALL_SUBMITTED(["patches commit"])
+        self.assertIn("the patches commit was too large to submit. The try run tested every commit, so submit it too", one)
+        two = CommentTemplates.NOTE_NOT_ALL_SUBMITTED(["vendoring commit", "patches commit"])
+        self.assertIn("the vendoring commit was too large to submit, so neither it nor the commit after it "
+                      "(the patches commit) was submitted.", two)
+        self.assertIn("so submit them too", two)
+        three = CommentTemplates.NOTE_NOT_ALL_SUBMITTED(["patch conflict resolution commit", "vendoring commit", "patches commit"])
+        self.assertIn("the patch conflict resolution commit was too large to submit, so neither it nor the commits after it "
+                      "(the vendoring commit and the patches commit) were submitted.", three)
+        self.assertNotIn("were too large", three)
+
     def _with_task_id(self, func):
         os.environ['TASK_ID'] = 'abc123'
         original_sleep = components.utilities.time.sleep

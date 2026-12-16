@@ -17,7 +17,7 @@ import pymysql
 sys.path.append(".")
 sys.path.append("..")
 import components.db
-from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBTYPE
+from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBTYPE, JOBNOTETYPE, JOBNOTESUBTYPE
 from components.dbc import DatabaseProvider
 from components.logging import SimpleLoggerConfig, log
 from components.utilities import Struct
@@ -104,16 +104,58 @@ class TestDatabaeQueries(unittest.TestCase):
             self.db.delete_job(job_id=job.id)
 
     def testUpgradeAddsTaskId(self):
-        # Put the database back to version 16, before jobs had a task_id
+        # Put the database back to version 16, before jobs had a task_id (or notes)
         mysql = self.db.db
         mysql._query_execute("ALTER TABLE jobs DROP COLUMN task_id")
+        mysql._query_execute("DROP TABLE job_notes")
         mysql._query_execute("UPDATE config SET v=16 WHERE k = 'database_version'")
 
-        self.assertEqual(self.db.check_database(), 17)
+        self.assertEqual(self.db.check_database(), components.db.CURRENT_DATABASE_CONFIG_VERSION)
         columns = [r['COLUMN_NAME'] for r in mysql._query_get_rows(
             "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = %s AND table_name = 'jobs'",
             (mysql.database_config['db'],))]
         self.assertIn('task_id', columns)
+
+    def testUpgradeAddsJobNotes(self):
+        # Put the database back to version 17, before jobs had notes
+        mysql = self.db.db
+        mysql._query_execute("DROP TABLE job_notes")
+        mysql._query_execute("UPDATE config SET v=17 WHERE k = 'database_version'")
+
+        self.assertEqual(self.db.check_database(), 18)
+        tables = [r['TABLE_NAME'] for r in mysql._query_get_rows(
+            "SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema = %s", (mysql.database_config['db'],))]
+        self.assertIn('job_notes', tables)
+
+    def testJobNotes(self):
+        library = Struct(**{
+            'name': 'test_library_notes',
+            'yaml_path': 'path/to/moz.yaml',
+        })
+        version = "test_notes_version"
+        job = self.db.create_job(JOBTYPE.VENDORING, library, version,
+                                 JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, JOBOUTCOME.PENDING, 50)
+        try:
+            self.assertEqual(job.notes, [])
+            self.db.add_job_note(job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.LICENSE_CHANGED, "License files changed: it's \u00e9 'quoted'")
+            self.db.add_job_note(job, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED, "The patches commit wasn't submitted.")
+            self.db.add_try_run(job, "try_rev", "all platforms")
+            self.db.add_phab_revision(job, 83001, "vendoring commit")
+            self.db.add_phab_revision(job, 83002, "patches commit")
+            self.assertEqual([n.subtype for n in job.notes], [JOBNOTESUBTYPE.LICENSE_CHANGED, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED])
+
+            # Read back, once each despite the joins with the try runs and revisions
+            loaded = self.db.get_job(library, version)
+            self.assertEqual([(n.type, n.subtype, n.note) for n in loaded.notes], [
+                (JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.LICENSE_CHANGED, "License files changed: it's \u00e9 'quoted'"),
+                (JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED, "The patches commit wasn't submitted.")])
+            self.assertEqual([p.revision for p in loaded.phab_revisions], [83001, 83002])
+            self.assertEqual(len(loaded.try_runs), 1)
+        finally:
+            # Deleting the job deletes its notes, or their foreign key would stop it
+            self.db.delete_job(job_id=job.id)
+        self.assertIsNone(self.db.get_job(library, version))
+        self.assertFalse(self.db.db._query_get_rows("SELECT * FROM job_notes WHERE job_id = %s", (job.id,)))
 
 
 class TestDatabaseConnection(unittest.TestCase):

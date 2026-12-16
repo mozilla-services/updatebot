@@ -26,7 +26,7 @@ from automation import Updatebot
 from components.utilities import Struct, raise_, AssertFalse
 from components.logging import SimpleLoggingTest, LoggingProvider, log, logEntryExitHeaderLine
 from components.dbc import DatabaseProvider
-from components.dbmodels import JOBSTATUS, JOBOUTCOME
+from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBNOTETYPE, JOBNOTESUBTYPE
 from components.mach_vendor import VendorProvider
 from components.hg import MercurialProvider
 from components.scmprovider import SCMProvider
@@ -580,6 +580,9 @@ class TestFunctionality(SimpleLoggingTest):
             self.assertEqual(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, j.status)
             self.assertEqual(JOBOUTCOME.PENDING, j.outcome)
             self.assertEqual(len(j.phab_revisions), 3)
+            # So that the comment ending the job can repeat it
+            self.assertEqual([(n.type, n.subtype) for n in j.notes], [(JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.AI_UNCERTAIN)])
+            self.assertIn("needed judgement", j.notes[0].note)
         finally:
             self._cleanup(u, expected_values)
 
@@ -1014,6 +1017,9 @@ class TestFunctionality(SimpleLoggingTest):
         self.assertEqual(len(too_large), 1, comments)
         self.assertIn("Phabricator refused arc's request of 53,672,412 bytes, over its limit of 33,554,432 bytes", too_large[0])
         self.assertIn("I did submit the commits before the one that was too large: D83050.", too_large[0])
+        # So that the comment ending the job says it isn't ready to land
+        self.assertEqual([(n.type, n.subtype) for n in j.notes], [(JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED)])
+        self.assertIn("the patches commit was too large to submit", j.notes[0].note)
 
     # Linking up the commit below the one that's too large fails: it's kept anyway
     @logEntryExitHeaderLine
@@ -1671,6 +1677,58 @@ class TestFunctionality(SimpleLoggingTest):
             _check_jobs(JOBSTATUS.DONE, JOBOUTCOME.BUILD_FAILED)
             self.assertTrue(abandoned[0], "Did not successfully abandon the phabricator patch.")
         finally:
+            self._cleanup(u, expected_values)
+
+    # What the bug was told earlier in the job is repeated when it's done, and a stack
+    # that isn't all on Phabricator isn't called ready to land
+    @logEntryExitHeaderLine
+    def testExistingJobAllSuccessRepeatsNotes(self):
+        call_counter = 0
+
+        @treeherder_response
+        def treeherder(request_type, fullpath):
+            if request_type == TYPE_HEALTH:
+                return "health_all_success.txt"
+            return "jobs_all_success.txt"
+
+        def get_filed_bugs(only_open):
+            if call_counter == 0:
+                return {}
+            return OrderedDict({50: {'id': 50, 'assigned_to_detail': {'email': 'nobody@mozilla.org'}}})
+
+        library_filter = 'dav1d'
+        (u, expected_values, _check_jobs) = self._setup(
+            library_filter,
+            lambda b: ["56082fc4acfacba40993e47ef8302993c59e264e|2021-02-09 15:30:04 -0500|2021-02-12 17:40:01 +0000"],
+            lambda: 50,  # get_filed_bug_id_func,
+            get_filed_bugs,  # filed_bug_ids_func
+            treeherder,
+        )
+        comments = []
+        original_comment_on_bug = u.bugzillaProvider.comment_on_bug
+        u.bugzillaProvider.comment_on_bug = lambda bug_id, comment, *args, **kwargs: (comments.append(comment), original_comment_on_bug(bug_id, comment, *args, **kwargs))
+        try:
+            u.run(library_filter=library_filter)
+            _check_jobs(JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS, JOBOUTCOME.PENDING)
+            lib = [lib for lib in u.libraryProvider.get_libraries(u.config_dictionary['General']['gecko-path']) if library_filter in lib.name][0]
+            j = u.dbProvider.get_job(lib, expected_values.library_new_version_id())
+            u.dbProvider.add_job_note(j, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.LICENSE_CHANGED, "This update changes license files (LICENSE).")
+            u.dbProvider.add_job_note(j, JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.NOT_ALL_SUBMITTED, "Not all of this update's commits are on Phabricator.")
+            # Only notes for the comment ending the job go in it
+            u.dbProvider.add_job_note(j, "some-other-place", JOBNOTESUBTYPE.MOZBUILD_ERROR, "A note for somewhere else.")
+            call_counter += 1
+
+            u.run(library_filter=library_filter)
+            _check_jobs(JOBSTATUS.DONE, JOBOUTCOME.ALL_SUCCESS)
+            done = [c for c in comments if "All the jobs in the try run succeeded" in c]
+            self.assertEqual(len(done), 1, comments)
+            self.assertIn("isn't ready to land as it is; see below.", done[0])
+            self.assertNotIn("review and land the patch", done[0])
+            self.assertIn("Also, from earlier in this update:\n\n- This update changes license files (LICENSE).\n"
+                          "- Not all of this update's commits are on Phabricator.\n", done[0])
+            self.assertNotIn("A note for somewhere else.", done[0])
+        finally:
+            u.bugzillaProvider.comment_on_bug = original_comment_on_bug
             self._cleanup(u, expected_values)
 
     # Create -> Jobs are Running -> All Success

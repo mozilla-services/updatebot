@@ -39,7 +39,7 @@ from components.utilities import Struct
 from components.logging import SimpleLoggingTest, LoggingProvider, log, logEntryExitHeaderLine
 from components.commandprovider import CommandProvider
 from components.dbc import DatabaseProvider
-from components.dbmodels import JOBSTATUS, JOBOUTCOME
+from components.dbmodels import JOBSTATUS, JOBOUTCOME, JOBNOTETYPE, JOBNOTESUBTYPE
 from components.mach_vendor import VendorProvider
 from components.hg import MercurialProvider
 from components.scmprovider import SCMProvider
@@ -1010,6 +1010,22 @@ class TestVendoringWithMercurial(SimpleLoggingTest):
         self.assertEqual(result.job.status, JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS)
         self._assert_job_and_commits(result, {"moz.yaml": "M", "lib.c": "M", "new.c": "A"}, {"lib.c": "M"})
         self.assertTrue(any("reported an error editing moz.build files" in c for c in result.comments), result.comments)
+        # So that the comment ending the job can repeat it
+        self.assertEqual([(n.type, n.subtype) for n in result.job.notes], [(JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.MOZBUILD_ERROR)])
+        self.assertIn("The 'fetch' vendoring stage couldn't add or remove every file", result.job.notes[0].note)
+
+    # An update that changes license files says so in its bug, and remembers it for
+    # the comment ending the job
+    @logEntryExitHeaderLine
+    def testStagesLicenseChangeIsNoted(self):
+        self._make_repo(stages=OrderedDict([("fetch", []), ("patches", [FIX_PATCH])]))
+        self._add_upstream(NEW_VERSION, dict(self.v1, **{"COPYING": "Some license\n"}))
+
+        result = self._run()
+
+        self.assertEqual(result.job.status, JOBSTATUS.AWAITING_SECOND_PLATFORMS_TRY_RESULTS)
+        self.assertEqual([(n.type, n.subtype) for n in result.job.notes], [(JOBNOTETYPE.JOB_DONE, JOBNOTESUBTYPE.LICENSE_CHANGED)])
+        self.assertIn(VENDOR_DIR + "/COPYING", result.job.notes[0].note)
 
     # The AI says it fixed the patch, but leaves its fix uncommitted: that's a
     # failure, not something to use or to throw away silently.

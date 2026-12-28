@@ -41,6 +41,10 @@ def repo_and_compare_url(repo, old_commit, new_commit):
 # Separator line placed between commit blocks in generated bug comments.
 COMMENT_SEPARATOR = "----------------------------------------\n"
 
+# Past this many commits, even one line for each is longer than a bug comment, so the
+# bug lists only their authors, and their other details aren't fetched
+MAX_COMMITS_TO_DESCRIBE = 1000
+
 
 class Commit:
     def __init__(self, pretty_line):
@@ -60,6 +64,8 @@ class Commit:
         self.parent_revision = None
         self.signed = None
         self.populated = False
+        # Whether the summary, description and changed files are known too
+        self.detailed = False
 
     def populate_details(self, repo, run):
         if self.populated:
@@ -68,8 +74,39 @@ class Commit:
         rev_range = [self.revision + "^", self.revision]
         self.parent_revision = run(["git", "rev-parse", self.revision + "^"]).stdout.strip()
 
-        files_changed = run(["git", "diff", "--name-status"] + rev_range).stdout.split("\n")
-        for f in files_changed:
+        self._add_files(run(["git", "diff", "--name-status"] + rev_range).stdout)
+
+        self.summary = run(["git", "log", "--pretty=%s", "-1", self.revision]).stdout
+        self.author = run(["git", "log", "--pretty=%an <%ae>", "-1", self.revision]).stdout
+        self.description = run(["git", "log", "--pretty=%b", "-1", self.revision]).stdout
+        # A signed commit (with GPG or SSH) has a gpgsig header. We can't verify the
+        # signature without the signer's key, only tell whether there is one.
+        # cat-file prints the commit as stored, which may not be UTF-8 (unlike git log,
+        # which converts it), but the header names we look for are ASCII.
+        headers = run(["git", "cat-file", "commit", self.revision]).stdout.split("\n\n", 1)[0]
+        self.signed = any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in headers.split("\n"))
+        self.revision_link = repo_and_commit_to_url(repo, self.revision)
+        self.detailed = True
+        self.populated = True
+
+    def populate_from(self, repo, parents, author, signed, summary=None, description=None, name_status=None):
+        """Fill in the details given, as `git log` prints them. Without summary,
+        description and name_status, only the author and signature are known: enough
+        for the author summary and a one-line entry, and the commit isn't detailed."""
+        self.parent_revision = parents.split()[0] if parents.split() else None
+        # Each value ends with a newline, as `git log -1` printed it
+        self.author = author + "\n"
+        self.signed = signed
+        self.revision_link = repo_and_commit_to_url(repo, self.revision)
+        self.detailed = summary is not None
+        if self.detailed:
+            self.summary = summary + "\n"
+            self.description = description + "\n"
+            self._add_files(name_status)
+        self.populated = True
+
+    def _add_files(self, name_status):
+        for f in name_status.split("\n"):
             f = f.strip()
             if not f:
                 continue
@@ -83,18 +120,6 @@ class Commit:
                 self.files_deleted.append(parts[1])
             else:
                 self.files_other.append(parts[0] + " " + parts[1])
-
-        self.summary = run(["git", "log", "--pretty=%s", "-1", self.revision]).stdout
-        self.author = run(["git", "log", "--pretty=%an <%ae>", "-1", self.revision]).stdout
-        self.description = run(["git", "log", "--pretty=%b", "-1", self.revision]).stdout
-        # A signed commit (with GPG or SSH) has a gpgsig header. We can't verify the
-        # signature without the signer's key, only tell whether there is one.
-        # cat-file prints the commit as stored, which may not be UTF-8 (unlike git log,
-        # which converts it), but the header names we look for are ASCII.
-        headers = run(["git", "cat-file", "commit", self.revision]).stdout.split("\n\n", 1)[0]
-        self.signed = any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in headers.split("\n"))
-        self.revision_link = repo_and_commit_to_url(repo, self.revision)
-        self.populated = True
 
     def __eq__(self, other):
         if isinstance(other, Commit):
@@ -356,8 +381,10 @@ class SCMProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
 
             # Step 7: Populate the lists with additional details about the commits
             if library.should_show_commit_details:
-                [c.populate_details(library.repo_url, self.run) for c in unseen_new_upstream_commits]
-                [c.populate_details(library.repo_url, self.run) for c in all_new_upstream_commits]
+                # The chained description lists every commit, however many there are
+                detailed = len(all_new_upstream_commits) <= MAX_COMMITS_TO_DESCRIBE or 'verbose-diff' in (getattr(task, 'options', None) or {})
+                self._populate_commits(all_new_upstream_commits + unseen_new_upstream_commits, library.repo_url,
+                                       common_ancestor, new_version, detailed)
 
         finally:
             # Step 8 Return us to the origin directory
@@ -386,6 +413,51 @@ class SCMProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
         commits.reverse()
         # Populate them into a class but don't get details just yet.
         return [Commit(c) for c in commits if c]
+
+    def _populate_commits(self, commits, repo, revision1, revision2, detailed):
+        """
+        Fill in the details of commits between revision1 and revision2 with two git
+        commands for the whole range, rather than several for each commit, which took
+        minutes for thousands of commits. Without detailed, only their authors and
+        signatures, as their descriptions and changed files couldn't be shown anyway.
+        """
+        by_revision = collections.defaultdict(list)
+        for c in commits:
+            if not c.populated:
+                by_revision[c.revision].append(c)
+        if not by_revision:
+            return
+        rev_range = "%s..%s" % (revision1, revision2)
+
+        # A signed commit (with GPG or SSH) has a gpgsig header. We can't verify the
+        # signature without the signer's key, only tell whether there is one. The
+        # headers are as stored, which may not be UTF-8 (unlike git log's output,
+        # which is converted), but the header names we look for are ASCII.
+        signed = {}
+        for record in self.run(["git", "rev-list", "--no-merges", "--header", rev_range]).stdout.split("\x00"):
+            lines = record.lstrip("\n").split("\n\n", 1)[0].split("\n")
+            if lines[0]:
+                signed[lines[0].strip()] = any(line.startswith(("gpgsig ", "gpgsig-sha256 ")) for line in lines[1:])
+
+        # Each commit starts with \x01, and its fields end with \x00, which can't be in them
+        fields = "%x01%H%x00%P%x00%an <%ae>%x00"
+        args = ["git", "log", "--no-merges"]
+        if detailed:
+            args += ["--format=" + fields + "%s%x00%b%x00", "--name-status"]
+        else:
+            args += ["--format=" + fields]
+        for record in self.run(args + [rev_range]).stdout.split("\x01")[1:]:
+            values = record.split("\x00")
+            revision, parents, author = values[:3]
+            details = {}
+            if detailed:
+                details = {"summary": values[3], "description": values[4], "name_status": values[5]}
+            for c in by_revision.pop(revision, []):
+                c.populate_from(repo, parents, author, signed.get(revision, False), **details)
+
+        # Any commit the range didn't include, one at a time
+        for c in [c for missing in by_revision.values() for c in missing]:
+            c.populate_details(repo, self.run)
 
     def _print_differing_commit_lists(self, list_a, list_a_name, list_b, list_b_name, problem):
         self.logger.log("%s." % problem, level=LogLevel.Error)
@@ -496,14 +568,13 @@ class SCMProvider(BaseProvider, INeedsCommandProvider, INeedsLoggingProvider):
 
             return s
 
-        details = _get_details(verbosity=3)
-        if len(details) > max_length:
-            details = _get_details(verbosity=2)
-        if len(details) > max_length:
-            details = _get_details(verbosity=1)
-        if len(details) > max_length:
-            details = _get_details(verbosity=0)
-        return [details]
+        # Commits without their details only have a one-line entry
+        verbosities = (3, 2, 1) if all(c.detailed for c in list_of_commits) else (1,)
+        for verbosity in verbosities:
+            details = _get_details(verbosity)
+            if len(details) <= max_length:
+                return [details]
+        return [_get_details(verbosity=0)]
 
     # -----------------------------------------------------------------
 

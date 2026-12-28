@@ -57,6 +57,30 @@ def FAKE_HISTORY_IS_ANCESTOR(expected_values, cmd):
     return (1, "")
 
 
+def FAKE_COMMIT_RANGE(expected_values, cmd):
+    # The revisions of the commits a `git log`/`git rev-list` over the command's
+    # range lists, like the faked `git log --pretty=%H|%ai|%ci` does
+    return [line.split("|")[0] for line in expected_values.git_pretty_output_func("_current" not in cmd)]
+
+
+def FAKE_COMMIT_DETAILS(expected_values, cmd):
+    # `git log --format=...` for the details of every commit in the range: the same
+    # values as the per-commit commands below
+    detailed = "--name-status" in cmd
+    records = []
+    for revision in FAKE_COMMIT_RANGE(expected_values, cmd):
+        record = "\x01%s\x00abcdef1234567890abcdef1234567890abcdef12\x00Tom Ritter\x00" % revision
+        if detailed:
+            record += "Roll SPIRV-Tools from a61d07a72763 to 1cda495274bb (1 revision)\x00%s\x00\n%s" % (GIT_COMMIT_BODY, GIT_DIFF_FILES_CHANGES)
+        records.append(record)
+    return "\n".join(records)
+
+
+def FAKE_COMMIT_HEADERS(expected_values, cmd):
+    # `git rev-list --header`: each commit as stored, signed, separated by NUL
+    return "".join("%s\n%s\x00" % (revision, GIT_CAT_FILE_SIGNED_COMMIT) for revision in FAKE_COMMIT_RANGE(expected_values, cmd))
+
+
 def SHARED_COMMAND_MAPPINGS(expected_values, command_callbacks):
     def echo_str(s):
         return s.replace("echo {", "echo '{")
@@ -171,6 +195,8 @@ def SHARED_COMMAND_MAPPINGS(expected_values, command_callbacks):
         ("git merge-base", lambda: "_current"),
         ("git rev-parse", lambda: "abcdef1234567890abcdef1234567890abcdef12"),
         ("git log --pretty=%H|%ai|%ci", lambda cmd: "\n".join(expected_values.git_pretty_output_func("_current" not in cmd))),
+        ("git log --no-merges --format=", lambda cmd: FAKE_COMMIT_DETAILS(expected_values, cmd)),
+        ("git rev-list --no-merges --header", lambda cmd: FAKE_COMMIT_HEADERS(expected_values, cmd)),
         ("git diff --name-status", lambda: GIT_DIFF_FILES_CHANGES),
         ("git log --pretty=%s", lambda: "Roll SPIRV-Tools from a61d07a72763 to 1cda495274bb (1 revision)"),
         ("git log --pretty=%an", lambda: "Tom Ritter"),

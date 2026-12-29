@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import subprocess
 import unittest
+from unittest import mock
 
 sys.path.append(".")
 sys.path.append("..")
@@ -467,6 +468,106 @@ class TestNonUTF8Commit(unittest.TestCase):
                 self.assertFalse(commit.signed)
             finally:
                 os.chdir(previous_dir)
+
+
+class TestPopulateCommits(unittest.TestCase):
+    """The details of a range of commits, fetched with two git commands for the whole
+    range, are those populate_details fetches with several for each commit."""
+
+    def setUp(self):
+        self.runner = CommandProvider({})
+        self.runner.update_config({'LoggingProvider': SimpleLogger({'local': True})})
+        self.scm = SCMProvider({})
+        self.scm.update_config({'LoggingProvider': SimpleLogger({'local': True}), 'CommandProvider': self.runner})
+        self.previous_dir = os.getcwd()
+        self.repo = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.repo)
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, self.previous_dir)
+        self.git = ["git", "-c", "user.name=Test Person", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+
+        subprocess.run(["git", "init", "-q"], check=True)
+        self._write({"keep.c": "int keep;\n", "old.c": "int old;\n", "gone.c": "int gone;\n"})
+        self.base = self._commit("Base")
+        self._write({"keep.c": "int keep = 1;\n", "new.c": "int added;\n"})
+        os.remove("gone.c")
+        os.rename("old.c", "renamed.c")
+        self._commit("Change some files\n\nA longer description,\nin two paragraphs.\n\nThe second one.")
+        self._signed_commit("A signed commit")
+        with open("message", "wb") as f:
+            f.write("Ajout d'une fonctionnalit\u00e9".encode("iso-8859-1"))
+        subprocess.run(self.git + ["-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--allow-empty", "-F", "message"], check=True)
+        self.head = self._rev("HEAD")
+
+    def _write(self, files):
+        for name, contents in files.items():
+            with open(name, "w") as f:
+                f.write(contents)
+
+    def _rev(self, rev):
+        return subprocess.run(["git", "rev-parse", rev], check=True, capture_output=True, text=True).stdout.strip()
+
+    def _commit(self, message):
+        subprocess.run(["git", "add", "-A", "."], check=True)
+        subprocess.run(self.git + ["commit", "-q", "--allow-empty", "-m", message], check=True)
+        return self._rev("HEAD")
+
+    def _signed_commit(self, message):
+        # A commit with a gpgsig header, which can't be made without a key otherwise
+        tree, parent = self._rev("HEAD^{tree}"), self._rev("HEAD")
+        raw = ("tree %s\nparent %s\nauthor Signer <signer@example.com> 1700000000 +0000\n"
+               "committer Signer <signer@example.com> 1700000000 +0000\n"
+               "gpgsig -----BEGIN PGP SIGNATURE-----\n \n wsBc\n -----END PGP SIGNATURE-----\n\n%s\n") % (tree, parent, message)
+        sha = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], input=raw, check=True,
+                             capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "reset", "-q", "--hard", sha], check=True)
+
+    def _commits(self):
+        return self.scm._commits_between(self.base, self.head)
+
+    def _fields(self, c):
+        return (c.parent_revision, c.author, c.signed, c.revision_link, c.summary, c.description,
+                c.files_added, c.files_deleted, c.files_modified, c.files_other)
+
+    def testSameDetailsAsOneCommitAtATime(self):
+        one_at_a_time = self._commits()
+        for c in one_at_a_time:
+            c.populate_details("https://github.com/org/repo", self.runner.run)
+        together = self._commits()
+        self.scm._populate_commits(together, "https://github.com/org/repo", self.base, self.head, detailed=True)
+
+        self.assertEqual(len(together), 3)
+        for a, b in zip(one_at_a_time, together):
+            self.assertTrue(b.populated and b.detailed)
+            self.assertEqual(self._fields(a), self._fields(b), b.revision)
+        self.assertEqual([c.signed for c in together], [False, True, False])
+        self.assertEqual(together[0].files_added, ["new.c"])
+        self.assertEqual(together[0].files_deleted, ["gone.c"])
+        self.assertEqual(together[0].files_modified, ["keep.c"])
+        self.assertEqual(together[0].description, "A longer description,\nin two paragraphs.\n\nThe second one.\n\n")
+
+    def testWithoutDetailsOnlyAuthorsAndSignatures(self):
+        commits = self._commits()
+        self.scm._populate_commits(commits, "https://github.com/org/repo", self.base, self.head, detailed=False)
+
+        self.assertTrue(all(c.populated and not c.detailed for c in commits))
+        self.assertEqual([c.author for c in commits], ["Test Person <test@example.com>\n", "Signer <signer@example.com>\n",
+                                                       "Test Person <test@example.com>\n"])
+        self.assertIn("1  Signer <signer@example.com> (signed but unverified)", SCMProvider.build_author_summary(commits))
+        # Only one-line entries, so a description too long for those is elided
+        one_line = self.scm.build_bug_description(commits, 100000)[0]
+        self.assertIn("by Signer <signer@example.com>", one_line)
+        self.assertNotIn("Files Added", one_line)
+        self.assertIn("3 commits elided", self.scm.build_bug_description(commits, 50)[0])
+
+    def testCheckForUpdateSkipsTheDetailsOfTooManyCommits(self):
+        library = Struct(repo_url="file://" + self.repo, name="Many-Commits", revision=self.base, should_show_commit_details=True)
+        self.scm.initialize()
+        self.addCleanup(self.scm.reset)
+        with mock.patch("components.scmprovider.MAX_COMMITS_TO_DESCRIBE", 2):
+            all_commits, _ = self.scm.check_for_update(library, Struct(branch=None), self.head, None)
+        self.assertEqual(len(all_commits), 3)
+        self.assertTrue(all(c.populated and not c.detailed for c in all_commits))
 
 
 if __name__ == '__main__':

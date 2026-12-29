@@ -28,6 +28,7 @@ def make_commit(revision, parent_revision, summary="Do a thing",
     c.parent_revision = parent_revision
     c.files_modified = files_modified if files_modified is not None else ["src/thing.c"]
     c.populated = True
+    c.detailed = True
     return c
 
 
